@@ -152,13 +152,14 @@ const alignmentSchema = {
 };
 
 function alignmentPrompt(ctx, gateNote, diff) {
-  const change = Buffer.byteLength(diff, "utf8") <= 60 * 1024 ? `Phase diff:\n${diff}` : `Read the complete phase diff in ${path.relative(repoRoot, diffPath).split(path.sep).join("/")}.`;
+  const wholeTask = ctx.plan.meta.risk !== "high";
+  const change = Buffer.byteLength(diff, "utf8") <= 60 * 1024 ? `Diff under review:\n${diff}` : `Read the complete diff in ${path.relative(repoRoot, diffPath).split(path.sep).join("/")}.`;
   return `You are reviewing a Codex implementation against its plan. Do NOT edit any file.
-Judge the diff and source files, not Codex's summary. For this phase, report DONE, PARTIAL,
+Judge the diff against the plan. Read source files only to confirm a suspected defect. Report DONE, PARTIAL,
 MISSING, OUT OF SCOPE, HANDS OFF, MUST FIX, COULD BE CUT and RISKS with file:line evidence.
 Check Done when, Covers and the interfaces the next phase relies on. Review like a senior
 developer and QA engineer who prefers the smallest change that solves the task:
-- MUST FIX: a concrete failing case (input, state, wrong result) in code this phase touched:
+- MUST FIX: a concrete failing case (input, state, wrong result) in code the diff changes:
   broken logic, unsafe input handling, lost data, an untested risky path. Only real defects.
 - OUT OF SCOPE also covers a new dependency, config option or abstraction the phase's Steps
   didn't call for${codexOnly ? "." : `, and ANY change to frontend files (pages, components, views, styles,
@@ -166,11 +167,11 @@ developer and QA engineer who prefers the smallest change that solves the task:
 - COULD BE CUT: code that duplicates something existing or serves no listed step. Report only.
 - Style, naming and taste are not findings. Return the structured fields requested.
 The gates and project checks already ran; do not run checks or browser audits.
-Nothing is committed. The diff includes new files and excludes local workflow state.
+The diff includes new files and excludes local workflow state.
 End text with VERDICT: PASS | NEEDS REWORK for clients that need a text verdict.
 
 Plan: ${ctx.plan.rel}
-Phase: ${ctx.plan.phase}${codexOnly ? " (the last phase: the diff covers the whole task, so check every phase's Done when and Covers)" : ""}
+Phase: ${ctx.plan.phase}${wholeTask ? " (the diff covers the whole task; check each phase's Scope, Steps, Done when, Covers and Hands off)" : ""}
 Gate/check result: ${gateNote || "not supplied"}
 ${change}`;
 }
@@ -195,7 +196,7 @@ async function runVerification() {
     : await lib.runClaudeAsync(repoRoot, {
       name: "alignment", task, prompt,
       model, effort: ctx.config.effort, allowed: alignmentTools, denied: alignmentDenied,
-      jsonSchema: alignmentSchema, maxTurns: 40, timeout: 30 * 60 * 1000,
+      jsonSchema: alignmentSchema, maxTurns: 20, timeout: 30 * 60 * 1000,
     });
   const started = !result.error && result.status === 0;
   const structured = result.structured;

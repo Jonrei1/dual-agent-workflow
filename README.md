@@ -122,7 +122,8 @@ flowchart TD
         codex --> build["Codex builds phase<br/>(Backend / logic only)"]
         build --> verify["Run project gates & checks"]
         verify -->|"Failure (exit 2)"| build
-        verify -->|Pass| align["Headless Claude:<br/>Alignment & QA Review"]
+        verify -->|"Pass, review due"| align["Headless Claude:<br/>Alignment Review"]
+        verify -->|"Pass, review deferred"| checkpoint
         align -->|"Rework needed (exit 3)"| build
         align -->|Pass| checkpoint["Claude reviews diff & requests commit approval"]
         checkpoint -->|Next phase| codex
@@ -134,7 +135,8 @@ flowchart TD
     front --> audit["Playwright UI audit (headed/headless)"]
     audit --> qa["Final QA: /ponytail-review"]
     direct --> qa
-    qa --> summary["Summary written to .codex/tasks/"]
+    qa --> finalAudit["Record Claude QA or audit backend with Codex"]
+    finalAudit --> summary["Summary written to .codex/tasks/"]
     summary --> done([Ready for production])
 ```
 
@@ -143,7 +145,7 @@ flowchart TD
 | Component | Responsibility |
 |---|---|
 | **Claude Code** (Interactive) | Planning, task routing, UI implementation, Playwright browser audits, final QA pass, commit approvals. |
-| **Codex CLI** (Interactive preferred) | Backend implementation and the required read-only whole-task code audit, including frontend review. |
+| **Codex CLI** (Interactive preferred) | Backend implementation and read-only backend audits for high-risk or Codex-reviewed plans. |
 | **Headless Claude** (Read-Only) | Verification step grading Codex's implementation against plan acceptance criteria. |
 | **ponytail** | Senior developer and QA reviewer plugin enforcing minimal diffs and clean architecture. |
 | **taste-skill** | UI/UX design direction for clean interfaces when Claude builds frontends. |
@@ -168,7 +170,7 @@ flowchart TD
    - Codex implements the phase inside the defined scope.
    - Automated test gates and project checks execute locally.
 4. **Alignment Verification**:
-   - Headless Claude evaluates the diff against plan requirements.
+   - Headless Claude evaluates the whole task diff on the last phase. High-risk plans review each phase.
    - If rework is needed, Codex receives actionable feedback.
 5. **Interactive Checkpoints**:
    - Claude presents the phase diff and asks for approval before creating a Git commit.
@@ -177,8 +179,8 @@ flowchart TD
    - Claude builds the frontend per UI specifications.
    - Claude audits the UI with Playwright across specified viewports and fixes defects.
 7. **Final QA & Summary**:
-   - Claude executes `/ponytail-review` across the full diff, then calls `autopilot.js audit PLAN`.
-   - Codex performs a required read-only code audit in the open terminal (or headless fallback), including committed phases and frontend work. Backend fixes return to Codex automatically; Claude fixes frontend findings. A current PASS is required before completion.
+   - Claude runs `/ponytail-review` across the full diff and records the verdict in `.codex/verify/<slug>/final-qa.md`, then calls `autopilot.js audit PLAN`.
+   - For plans with backend phases and `risk: high` or `review: codex`, Codex audits the backend diff in the open terminal or headless fallback. For UI-only and other plans, the audit records Claude's `QA: PASS`. A current audit PASS is required before completion.
    - A task summary is generated in `.codex/tasks/<date>-<task>.md`.
 
 ---
@@ -225,9 +227,9 @@ node .codex/hooks/claude-verify.js --print-checks
 
 ## Cost of a Run
 
-- **Dual-agent mode**: Requires **(phases + reworks)** read-only headless Claude alignment calls per task, plus a final Codex code audit and any audit reworks. There are **no headless UI calls** (Claude audits its own frontend directly in your interactive session).
+- **Dual-agent mode**: One headless Claude alignment call per task with backend phases, or one per phase for high-risk plans, plus any reworks. Only plans with backend phases and `risk: high` or `review: codex` use a final Codex audit. Claude runs the UI audit in your interactive session.
 - **Single-agent modes**:
-  - `--codex-only`: **1 + reworks** read-only `codex exec` alignment calls per task (on the final phase).
+  - `--codex-only`: One read-only `codex exec` alignment call on the final phase, or one per phase for high-risk plans, plus any reworks.
   - `--claude-only`: 0 headless verification calls.
 - Phase gates and check failures before alignment trigger no model calls.
 

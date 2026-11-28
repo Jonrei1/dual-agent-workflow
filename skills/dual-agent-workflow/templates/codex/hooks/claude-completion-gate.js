@@ -26,13 +26,13 @@ function main() {
   if (!codeChanges(session.tree, current).length) return {};
   const state = lib.readJsonFile(path.join(root, ".codex", "autopilot", "status.json"));
   if (["stuck", "failed"].includes(state?.state) && state.reason) return { systemMessage: `Task blocked, not complete: ${state.reason}` };
-  if (!state?.plan || !lib.planPattern.test(state.plan) || !lib.treeExists(root, state.startTree)) return block("Code changed without a recorded task. Save the approved plan and record its original baseline; do not claim completion without the required Codex audit.");
+  if (!state?.plan || !lib.planPattern.test(state.plan) || !lib.treeExists(root, state.startTree)) return block("Code changed without a recorded task. Save the approved plan and record its original baseline; do not claim completion without the required audit.");
   if (codeChanges(session.tree, state.startTree).length) return block("Code changed before begin recorded the task baseline. Restore the correct original task baseline before auditing; those changes must be included.");
   const audit = lib.readJsonFile(path.join(lib.taskVerifyDir(root, state.slug), "code-audit.json"));
   if (audit?.verdict !== "PASS" || audit.base !== state.startTree || audit.tree !== current
       || audit.planHash !== lib.fileHash(path.join(root, state.plan))
       || audit.configHash !== lib.fileHash(path.join(root, ".codex", "verify.json"))) {
-    return block(`Run node .codex/autopilot.js audit ${state.plan} automatically. Fix backend findings through Codex and frontend findings through Claude, then audit again. Never ask the user to hand off the work. If blocked, record stop --reason and report the blocker instead of claiming success.`);
+    return block(`Complete final QA and run node .codex/autopilot.js audit ${state.plan} automatically. Route any Codex audit findings through Codex, then audit again. Never ask the user to hand off the work. If blocked, record stop --reason and report the blocker instead of claiming success.`);
   }
   fs.writeFileSync(file, JSON.stringify({ tree: current }));
   return {};

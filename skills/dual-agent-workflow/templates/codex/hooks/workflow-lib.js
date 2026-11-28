@@ -937,6 +937,7 @@ module.exports = {
   plansRel,
   codexRulesRel,
   planPattern,
+  frontendPattern,
   runClaudeAsync,
   runShellAsync,
   killTree,

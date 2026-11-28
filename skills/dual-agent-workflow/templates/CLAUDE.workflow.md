@@ -19,8 +19,7 @@ phase. **Codex builds everything non-UI: the backend and API, standalone functio
 Codex-builds-then-Claude-fixes rework. Backend problems found while building the frontend go to Codex.
 Smallest change first (ponytail, when installed: /ponytail): reuse what exists, add no
 dependency, option or abstraction the task doesn't need, and plan the fewest phases that keep
-each diff reviewable (one is fine). Explore only what the task needs: graphify query first, and
-at most 2 Explore subagents with model: "haiku", only when the work spans many files.
+each diff reviewable (one is fine). Use graphify query before reading raw files.
 <!-- /only -->
 <!-- only:claude -->
 One task per clone/worktree. Before editing, record HEAD and staged/unstaged changes in .codex/tasks/<slug>-base.md.
@@ -31,8 +30,7 @@ Codex; never hand work off. Smallest change first (ponytail, when installed: /po
 what exists, add no dependency, option or abstraction the task doesn't need, and plan the fewest
 phases that keep each diff reviewable (one is fine).
 You carry the whole task alone, so spend tokens carefully: graphify query, path or explain before
-reading raw files; read only the files a phase touches; at most 1 Explore subagent with model:
-"haiku", only when the work spans many files; no subagent for what a few tool calls answer.
+reading raw files. Read only the files a phase touches.
 Reply in caveman mode when installed (/caveman); code, commits, plans, reports and summaries stay normal prose.
 <!-- /only -->
 
@@ -59,17 +57,15 @@ Reply in caveman mode when installed (/caveman); code, commits, plans, reports a
   (re-run `begin` after a deliberate edit). For a second task at once, use a git worktree.
 
 ### Review when Codex finishes
-- Done (0): read per-phase alignment/check reports, spot-check git diff and git status. Then
+- Done (0): read the last phase's alignment report and spot-check git diff and git status. Then
   request approval and commit the last backend phase, build the frontend (ui: yes), then QA and request approval to commit that work separately.
 - Paused (0): review the passing phase, ask approval and commit, then handoff --phase for the next id and wait again. After the approved commit succeeds, continue automatically in the same turn: run the handoff and start wait without asking.
 - Stuck (4) or failed (1): explain the reason and Codex's last message. Resolve environment
   or plan problems; automatically retry handoff --phase N --continue for in-scope fixes, respecting retry limits. For NOT STARTED, use --phase N without --continue.
 - Timed out (6): report whether Codex never started or is still running; offer to wait again.
-- QA pass: review the current phase before its commit; final QA reviews the entire diff from recorded task-base HEAD
-  through the working tree (including committed phases), using /ponytail-review when installed. Fix mechanical Must findings; behavior problems
-  go automatically to Codex as in-scope rework with --phase N --continue; keep the original plan and task baseline. Report Should and Nice findings
-  without acting on them.
-- After frontend/Playwright and QA fixes, run `node .codex/autopilot.js audit .codex/plans/<slug>.md` with run_in_background: true. Read code-audit.md; send backend findings to Codex automatically, fix frontend findings yourself, rerun checks and audit until PASS (two reworks maximum). This is required even for UI-only tasks.
+- Before each phase commit, spot-check its diff and confirm gates and project checks passed.
+- After all implementation and Playwright work, run one full /ponytail-review from the task baseline through the working tree, including committed phases. Fix Must findings and record the result in .codex/verify/<slug>/final-qa.md. End with `QA: PASS` or `QA: NEEDS REWORK`. Report Should and Nice findings.
+- After QA passes, run `node .codex/autopilot.js audit .codex/plans/<slug>.md` with run_in_background: true. For plans with backend phases and risk: high or review: codex, Codex audits the backend diff. All findings in code-audit.md go back to Codex for up to two reworks. For UI-only and other plans, the audit records Claude's final QA. Require a current PASS before completion.
 - Write .codex/tasks/<YYYY-MM-DD>-<slug>.md from the template below (25 lines max), using the actual diff for deviations; report shipped work, verdicts, baseline failures and follow-ups.
   Record paused or unfinished work as such instead of claiming the task passed.
 - During Codex execution, new check failures and alignment findings go back to Codex within scope; after completion, send in-scope backend problems to Codex automatically with --phase N --continue. The helper updates the graph at close; after direct code edits run graphify update . once.
@@ -150,7 +146,7 @@ screenshots, then `UI AUDIT: PASS | NEEDS REWORK | BLOCKED`).
 - Date: <YYYY-MM-DD>
 - Risk: normal | high
 <!-- only:dual -->
-- Plan reviewed by Codex: yes | no
+- Codex review/audit: yes | no
 <!-- /only -->
 <!-- only:claude -->
 - Plan reviewed: yes | no

@@ -206,7 +206,7 @@ test("--claude-only sets up Claude alone: no Codex rules or hooks, and Claude bu
   assert.strictEqual(manifestMode(dir), "claude");
   const rules = read(dir, "CLAUDE.local.md");
   assert.match(rules, /Claude builds everything: backend, functions, scraping and every frontend/);
-  assert.match(rules, /at most 1 Explore subagent/);
+  assert.match(rules, /Read only the files a phase touches/);
   assert.match(rules, /caveman/);
   assert.doesNotMatch(rules, /handoff|autopilot\.js review|<!-- only|Codex implements/);
   assert.ok(!fs.existsSync(path.join(dir, ".codex/workflow/CODEX.md")));
@@ -512,6 +512,7 @@ test("handoff sends the plan to the Codex session open in the repo, and names it
 
 test("handoff with no open session starts Codex headlessly and cannot pass failed alignment", () => {
   const dir = workflowRepo();
+  write(dir, ".codex/plans/add-badge.md", goodPlan.replace("risk: normal", "risk: high"));
   const codex = fakeCodex();
   const claude = fakeClaude({ verdict: "NEEDS REWORK" });
   const env = { PATH: `${codex.env.PATH.split(path.delimiter)[0]}${path.delimiter}${claude.env.PATH}` };
@@ -639,11 +640,11 @@ ui: no
 const oldError = "src/old.ts(1,23): error TS2307: Cannot find module 'exceljs'.";
 
 // A repo whose gate prints errors.txt and fails when it isn't empty.
-function gateRepo(errors) {
+function gateRepo(errors, plan = gatePlan) {
   const dir = gitRepo();
   const result = install(dir);
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
-  write(dir, ".codex/plans/fix-label.md", gatePlan);
+  write(dir, ".codex/plans/fix-label.md", plan);
   write(dir, ".codex/verify.json", JSON.stringify({ checks: [] }));
   write(dir, "gate.js", 'const fs = require("fs");\nconst text = fs.existsSync("errors.txt") ? fs.readFileSync("errors.txt", "utf8") : "";\nprocess.stdout.write(text);\nprocess.exit(text.trim() ? 1 : 0);\n');
   write(dir, "errors.txt", errors);
@@ -662,7 +663,7 @@ function completion(dir, event, session = "test-session") {
   return JSON.parse(result.stdout);
 }
 
-test("automatic headless execution runs actual gates and alignment, then requires a separate code audit", () => {
+test("normal-risk backend execution requires final Claude QA and makes no Codex audit call", () => {
   const dir = gateRepo("");
   const runtime = fakeCloseTools(fakeClaude());
   const codex = fakeCodex({ execute: true });
@@ -672,16 +673,28 @@ test("automatic headless execution runs actual gates and alignment, then require
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
   assert.strictEqual(JSON.parse(read(dir, ".codex/autopilot/status.json")).state, "done");
   assert.match(completion(dir, { hook_event_name: "Stop" }).reason, /audit/);
+  const codexArgs = fs.readFileSync(codex.argsFile, "utf8");
+  result = step(dir, ["audit"], env);
+  assert.strictEqual(result.status, 1);
+  assert.match(result.stderr, /final-qa\.md/);
+  write(dir, ".codex/verify/fix-label/final-qa.md", "QA: NEEDS REWORK\n");
+  assert.strictEqual(step(dir, ["audit"], env).status, 1);
+  write(dir, ".codex/verify/fix-label/final-qa.md", "QA: PASS\n");
   result = step(dir, ["audit"], env);
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  const audit = JSON.parse(read(dir, ".codex/verify/fix-label/code-audit.json"));
+  assert.strictEqual(audit.auditor, "Claude");
+  assert.strictEqual(audit.verdict, "PASS");
+  assert.match(read(dir, ".codex/verify/fix-label/code-audit.md"), /CODE AUDIT: PASS/);
+  assert.strictEqual(fs.readFileSync(codex.argsFile, "utf8"), codexArgs);
+  assert.strictEqual(JSON.parse(read(dir, ".codex/autopilot/status.json")).auditAttempts || 0, 0);
   assert.deepStrictEqual(completion(dir, { hook_event_name: "Stop" }), {});
-  assert.match(read(dir, ".codex/verify/fix-label/task.diff"), /src\/label.js/);
-  const auditArgs = JSON.parse(fs.readFileSync(codex.argsFile, "utf8"));
-  assert.strictEqual(auditArgs[auditArgs.indexOf("--sandbox") + 1], "read-only");
 });
 
-test("the final audit uses the open CLI, covers committed backend and frontend changes, and expires after edits", () => {
-  const dir = gateRepo("");
+const highRiskGatePlan = gatePlan.replace("risk: normal", "risk: high");
+
+test("the Codex audit uses the open CLI, covers committed backend changes and expires after edits", () => {
+  const dir = gateRepo("", highRiskGatePlan);
   completion(dir, { hook_event_name: "SessionStart" });
   assert.strictEqual(step(dir, ["begin"]).status, 0);
   assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
@@ -690,6 +703,7 @@ test("the final audit uses the open CLI, covers committed backend and frontend c
   git(dir, "add", "src/label.js");
   git(dir, "commit", "-qm", "backend checkpoint");
   write(dir, "src/Page.jsx", "export default () => <p>right</p>;\n");
+  write(dir, "src/components/page.ts", "export const label = 'right';\n");
   const codex = fakeCodex({ threads: [liveThread(liveId, dir)], audit: { verdict: "PASS", findings: [] } });
   const result = step(dir, ["audit"], { ...codex.env, CCW_WAIT_POLL_MS: "10" });
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
@@ -697,7 +711,8 @@ test("the final audit uses the open CLI, covers committed backend and frontend c
   assert.match(fs.readFileSync(codex.argsFile, "utf8"), /--resume/);
   const diff = read(dir, ".codex/verify/fix-label/task.diff");
   assert.match(diff, /src\/label.js/);
-  assert.match(diff, /src\/Page.jsx/);
+  assert.doesNotMatch(diff, /src\/(?:Page\.jsx|components\/page\.ts)/);
+  assert.match(read(dir, ".codex/verify/fix-label/code-audit-request.md"), /Frontend work belongs to Claude and is out of scope/);
   assert.deepStrictEqual(completion(dir, { hook_event_name: "Stop" }), {});
   write(dir, "src/label.js", "exports.label = 'wrong again';\n");
   assert.strictEqual(completion(dir, { hook_event_name: "Stop" }).decision, "block");
@@ -705,7 +720,7 @@ test("the final audit uses the open CLI, covers committed backend and frontend c
 });
 
 test("audit findings cannot pass, remain assigned to their implementer and stop after two reworks", () => {
-  const dir = gateRepo("");
+  const dir = gateRepo("", highRiskGatePlan);
   assert.strictEqual(step(dir, ["begin"]).status, 0);
   assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
   write(dir, "src/label.js", "exports.label = 'wrong';\n");
@@ -716,9 +731,10 @@ test("audit findings cannot pass, remain assigned to their implementer and stop 
   assert.strictEqual(step(dir, ["audit"], codex.env).status, 4);
 });
 
-test("frontend-only plans need no dummy phase but require Playwright and the Codex audit", () => {
+test("frontend-only plans require Playwright and Claude QA even with review: codex", () => {
   const dir = workflowRepo();
-  write(dir, ".codex/plans/add-badge.md", goodPlan.slice(0, goodPlan.indexOf("## Phase 1")).replace("**Covers:** A1", "**Covers:** A1, A2"));
+  write(dir, ".codex/plans/add-badge.md", goodPlan.slice(0, goodPlan.indexOf("## Phase 1")).replace("review: none", "review: codex").replace("**Covers:** A1", "**Covers:** A1, A2"));
+  completion(dir, { hook_event_name: "SessionStart" });
   const plan = ".codex/plans/add-badge.md";
   assert.strictEqual(autopilot(dir, ["check", plan]).status, 0);
   assert.strictEqual(autopilot(dir, ["begin", plan]).status, 0);
@@ -726,8 +742,12 @@ test("frontend-only plans need no dummy phase but require Playwright and the Cod
   const codex = fakeCodex();
   assert.strictEqual(autopilot(dir, ["audit", plan], codex.env).status, 1);
   write(dir, ".codex/verify/add-badge/final-ui-audit.md", "UI AUDIT: PASS\n");
+  assert.strictEqual(autopilot(dir, ["audit", plan], codex.env).status, 1);
+  write(dir, ".codex/verify/add-badge/final-qa.md", "QA: PASS\n");
   const result = autopilot(dir, ["audit", plan], codex.env);
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  assert.ok(!fs.existsSync(codex.argsFile));
+  assert.deepStrictEqual(completion(dir, { hook_event_name: "Stop" }), {});
 });
 
 test("session checks exempt read-only and documentation edits, detect unplanned code, and report blockers", () => {
@@ -755,7 +775,7 @@ test("session discovery accepts a CLI opened in a repository subfolder, not anot
 });
 
 test("dispatch locks, invalid audit responses and changed inputs fail closed", () => {
-  const dir = gateRepo("");
+  const dir = gateRepo("", highRiskGatePlan);
   assert.strictEqual(step(dir, ["begin"]).status, 0);
   write(dir, ".codex/autopilot/execution.lock", "busy");
   const codex = fakeCodex();
@@ -954,8 +974,9 @@ test("green verification deduplicates checks and makes one structured alignment 
   const calls = claude.calls();
   assert.strictEqual(calls.length, 1);
   assert.ok(calls[0].args.includes("--json-schema"));
-  assert.strictEqual(calls[0].args[calls[0].args.indexOf("--max-turns") + 1], "40");
-  assert.match(calls[0].prompt, /Phase diff:[\s\S]*module.exports/);
+  assert.strictEqual(calls[0].args[calls[0].args.indexOf("--max-turns") + 1], "20");
+  assert.match(calls[0].prompt, /Read source files only to confirm a suspected defect/);
+  assert.match(calls[0].prompt, /Diff under review:[\s\S]*module.exports/);
   assert.match(read(dir, ".codex/verify/fix-label/alignment.md"), /all: src\/label.js:1/);
   for (const file of ["phase-1.alignment.md", "phase-1.checks.log", "phase-1.diff"]) {
     assert.ok(fs.existsSync(path.join(dir, ".codex/verify/fix-label", file)), file);
@@ -1267,7 +1288,8 @@ test("closing a ui: yes plan makes no headless Claude call and no browser step: 
 
 // ---- end to end: one whole task against the fake agents ----
 
-test("end to end: install, check, handoff, two backend phases, close and wait, leaving the frontend to Claude", () => {
+test.each(["normal", "high"])("end to end: %s risk alignment across two backend phases, leaving the frontend to Claude", (risk) => {
+  const deferred = risk === "normal";
   const dir = gitRepo();
   write(dir, "app.txt", "tracked\n");
   git(dir, "add", "-A");
@@ -1286,7 +1308,7 @@ ${extra}**Gate (must pass):**
 `;
   write(dir, ".codex/plans/e2e-task.md", `---
 task: e2e-task
-risk: normal
+risk: ${risk}
 review: none
 ui: yes
 ---
@@ -1328,6 +1350,7 @@ ${phase(2, "Contract", "A1", "**Hands off:** \`getCount()\` in src/p1.js returns
   ok(run("phase", "1"));
   write(dir, "src/p1.js", "exports.getCount = () => 1;\n");
   ok(run("verify", "1"));
+  assert.deepStrictEqual(claude.calls().map((call) => call.name), deferred ? [] : ["alignment"]);
   ok(run("phase", "2"));
   write(dir, "src/p2.js", "exports.contract = true;\n");
   ok(run("verify", "2"));
@@ -1335,7 +1358,7 @@ ${phase(2, "Contract", "A1", "**Hands off:** \`getCount()\` in src/p1.js returns
   const waited = run("wait", "--timeout", "30");
   ok(waited);
   assert.match(waited.stdout, /Run e2e-task: DONE/);
-  assert.match(waited.stdout, /Phase 1 \(API\): PASS/);
+  assert.ok(waited.stdout.includes(`Phase 1 (API): PASS (alignment ${deferred ? "deferred" : "PASS"}, checks pass)`));
   assert.match(waited.stdout, /Phase 2 \(Contract\): PASS/);
   assert.match(waited.stdout, /build the frontend/);
 
@@ -1346,14 +1369,20 @@ ${phase(2, "Contract", "A1", "**Hands off:** \`getCount()\` in src/p1.js returns
 
   // Per-task reports, nothing global, and no UI step from the scripts.
   const reports = path.join(dir, ".codex", "verify", "e2e-task");
-  for (const file of ["phase-1.alignment.md", "phase-2.alignment.md", "phase-1.checks.log", "state.json"]) assert.ok(fs.existsSync(path.join(reports, file)), file);
+  for (const file of ["phase-2.alignment.md", "phase-1.checks.log", "state.json"]) assert.ok(fs.existsSync(path.join(reports, file)), file);
+  assert.strictEqual(fs.existsSync(path.join(reports, "phase-1.alignment.md")), !deferred);
   assert.ok(!fs.existsSync(path.join(reports, "final-ui-audit.md")), "Claude writes the UI audit, not a script");
   assert.ok(!fs.existsSync(path.join(dir, ".codex", "verify", "alignment.md")));
   assert.ok(!fs.existsSync(path.join(dir, ".codex", "verify", "state.json")));
 
   // Senior-dev/QA lens, frontend out of scope for Codex, no headless UI call, run owner.
-  assert.deepStrictEqual(claude.calls().map((call) => call.name), ["alignment", "alignment"]);
-  assert.match(claude.calls()[0].prompt, /MUST FIX/);
+  const calls = claude.calls();
+  assert.deepStrictEqual(calls.map((call) => call.name), deferred ? ["alignment"] : ["alignment", "alignment"]);
+  assert.match(calls.at(-1).prompt, /MUST FIX/);
+  const diff = read(dir, ".codex/verify/e2e-task/phase-2.diff");
+  assert.strictEqual(calls.at(-1).prompt.includes("the diff covers the whole task"), deferred);
+  assert.strictEqual(diff.includes("src/p1.js"), deferred);
+  assert.match(diff, /src\/p2\.js/);
   const final = JSON.parse(read(dir, ".codex/autopilot/status.json"));
   assert.strictEqual(final.state, "done");
   assert.match(final.owner, /test@example\.com/);

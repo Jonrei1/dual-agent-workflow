@@ -45,7 +45,7 @@ test("the rules wire in ponytail, taste-skill, the headed or headless question a
   assert.ok(claude.trimEnd().split("\n").length <= 105);
   assert.ok(/```md\n([\s\S]*?)```/.exec(claude)[1].trimEnd().split("\n").length <= 25);
   for (const term of ["AskUserQuestion", "review", "handoff", "wait", "final-ui-audit.md", ".codex/tasks/", "git commit"]) assert.ok(claude.includes(term), term);
-  for (const term of ['model: "haiku"', "### Frontend", "Claude builds every frontend, from the start", "## Frontend (Claude)", "backend only", "Don't write app files while the run is active", "/ponytail-review", "redesign-existing-projects", "design-taste-frontend", "headed", "headless", "mcp__playwright-headed__*", "- Browser:", "worktree", "/execute-ui-plan", "frontend-ai-slop.md", "ui-ux-pro-max", "systematic-debugging"]) assert.ok(claude.includes(term), term);
+  for (const term of ["final-qa.md", "QA: PASS", "Codex review/audit: yes | no", "### Frontend", "Claude builds every frontend, from the start", "## Frontend (Claude)", "backend only", "Don't write app files while the run is active", "/ponytail-review", "redesign-existing-projects", "design-taste-frontend", "headed", "headless", "mcp__playwright-headed__*", "- Browser:", "worktree", "/execute-ui-plan", "frontend-ai-slop.md", "ui-ux-pro-max", "systematic-debugging"]) assert.ok(claude.includes(term), term);
   assert.match(claude, /^<!-- dual-agent-workflow:end -->\n?$/m);
   const codex = forMode(read(path.join(templates, "AGENTS.codex.md")), "dual");
   assert.match(claude, /backend and API, standalone functions and logic, and web scraping/);
@@ -74,7 +74,7 @@ test("single-agent rules are short, carry nothing about the absent agent and spe
   assert.ok(claude.trimEnd().split("\n").length <= 85);
   assert.ok(/```md\n([\s\S]*?)```/.exec(claude)[1].trimEnd().split("\n").length <= 25);
   assert.doesNotMatch(claude, /handoff|autopilot\.js (review|wait)|Codex implements|<!-- only/);
-  for (const term of ["at most 1 Explore subagent", "graphify query", "caveman", "/ponytail-review", "Before every git commit", "Approving a commit also approves the next phase", "git commit --only", "final-ui-audit.md", "mcp__playwright-headed__*"]) assert.ok(claude.includes(term), term);
+  for (const term of ["graphify query", "caveman", "/ponytail-review", "Before every git commit", "Approving a commit also approves the next phase", "git commit --only", "final-ui-audit.md", "mcp__playwright-headed__*"]) assert.ok(claude.includes(term), term);
   const codex = forMode(read(path.join(templates, "AGENTS.codex.md")), "codex");
   assert.doesNotMatch(codex, /Claude|handoff|<!-- only|Never run git commit/);
   for (const term of ["This project uses Codex alone", "wait for explicit approval", "without asking to continue", "once,\n     on the last phase", "$caveman:caveman", "$ponytail:ponytail", "graphify query", "git commit --only", "final-ui-audit.md", "taste-skill"]) assert.ok(codex.includes(term), term);
@@ -100,7 +100,7 @@ test("Claude asks approval for every phase commit before continuing, with final 
   assert.match(claude, /Rejected or pending approval, or a failed commit, blocks the next handoff/);
   assert.match(claude, /never bypass hooks or treat silence as approval/);
   assert.match(claude, /skip empty commits/);
-  assert.match(claude, /entire diff from recorded task-base HEAD\n  through the working tree \(including committed phases\)/);
+  assert.match(claude, /one full \/ponytail-review from the task baseline through the working tree, including committed phases/);
   assert.match(claude, /base HEAD and all checkpoint SHAs/);
   assert.doesNotMatch(claude, /Never run git commit|\/ponytail-review uncommitted/);
   assert.match(read(path.join(templates, "AGENTS.codex.md")), /Never run git commit, git add, git stash or git push/);
@@ -110,13 +110,13 @@ test("Claude asks approval for every phase commit before continuing, with final 
 test("docs state the call counts, the single-agent modes and every plugin", () => {
   for (const file of docs.slice(0, 2)) {
     const text = read(file);
-    assert.match(text, /phases \+ reworks/);
-    assert.match(text, /1 \+ reworks/);
+    assert.match(text, /one per phase for high-risk plans|phases \+ reworks/);
+    assert.match(text, /one .*alignment call|1 \+ reworks/i);
     assert.match(text, /--claude-only/);
     assert.match(text, /--codex-only/);
     assert.match(text, /caveman/);
     assert.doesNotMatch(text, /1 \+ UI reworks/);
-    assert.match(text, /no UI calls|no headless UI calls/);
+    assert.match(text, /no UI calls|no headless UI calls|Claude runs the UI audit in your interactive session/);
     assert.match(text, /ponytail/);
     assert.match(text, /taste-skill/);
   }

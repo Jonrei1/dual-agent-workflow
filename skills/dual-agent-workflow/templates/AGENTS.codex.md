@@ -51,10 +51,8 @@ Before editing, record HEAD and staged/unstaged changes in .codex/tasks/<slug>-b
    - Implement that phase. Read only its listed files before editing; use graphify for
      other dependencies. Provide its Hands off before moving on. Keep changes within scope.
    - Run `node .codex/autopilot.js verify .codex/plans/<task>.md <N>`.
-<!-- only:codex -->
      It runs gates and project checks on every phase, and the read-only alignment review once,
-     on the last phase, over the whole task diff.
-<!-- /only -->
+     on the last phase, over the whole task diff. Plans with risk: high review each phase.
      Exit 0: go to the next phase. Exit 2: fix the listed new gate/check failures within
      scope, then verify again; leave baseline failures alone. Exit 3: read
      .codex/verify/<task>/alignment.md, fix every MISSING, PARTIAL and MUST FIX item and undo
@@ -109,9 +107,10 @@ Frontend work is Claude's: leave it alone, and expose what it needs (endpoints, 
 errors) exactly as the last phase's Hands off describes.
 
 ### Final code audit
-When asked for a read-only code audit, review all task changes including frontend files.
-Return the requested verdict and evidence in the terminal; do not edit files or call audit recursively.
-Implementation ownership restrictions above do not exclude frontend files from review.
+Autopilot requests a read-only Codex audit only for plans with backend phases and risk: high or
+review: codex. Review the supplied backend diff, including committed changes, and assign every
+finding to Codex. Claude reviews frontend work and supplies final QA for Claude-only audits.
+Return the requested verdict and evidence in the terminal. Do not edit files or call audit recursively.
 
 ### Plan review
 Plan review is performed before handoff by `autopilot.js review`, using read-only Codex.

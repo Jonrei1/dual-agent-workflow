@@ -6,7 +6,7 @@
 // Claude records the task baseline, then runs handoff in the background. It starts
 // the open Codex terminal automatically; no session means headless fallback.
 // Interactive Codex calls phase/verify/close; the host owns those in headless fallback. Claude builds frontend,
-// then audit reviews the whole task through a separate read-only Codex call.
+// then audit records Claude's final QA or sends the backend diff to Codex for read-only review.
 //
 //   node .codex/autopilot.js check   .codex/plans/<slug>.md      planning checklist (exit 1 if not runnable)
 //   node .codex/autopilot.js handoff .codex/plans/<slug>.md      use the open Codex CLI, or headless fallback [--phase N] [--continue]
@@ -209,13 +209,11 @@ function gateNoteFor(phase, preexisting = []) {
     : note;
 }
 
-// Green gates and checks are followed by one read-only alignment review. A Codex-only project
-// has one agent paying for every call, so it reviews once: on the last phase, over the whole
-// task's diff since `begin`. Earlier phases pass on their gates and checks.
+// Normal-risk plans review the whole task on the last phase. High-risk plans review each phase.
 function verify(phase, phaseBase, preexisting = []) {
-  const planPhases = readPlan().phases;
-  const once = lib.workflowMode(repoRoot) === "codex";
-  if (once && planPhases[planPhases.length - 1].id !== phase.id) {
+  const plan = readPlan();
+  const once = plan.meta.risk !== "high";
+  if (once && plan.phases.at(-1).id !== phase.id) {
     log(`verify: phase ${phase.id} passes on gates and checks; the alignment review runs once, on the last phase`);
     setStatus({ phases: { ...(status.phases || {}), [phase.id]: { verdict: "PASS", alignment: "deferred", checks: "pass", preexisting } } });
     return true;
@@ -280,7 +278,7 @@ const auditSchema = {
   type: "object", properties: {
     verdict: { type: "string", enum: ["PASS", "NEEDS REWORK"] },
     findings: { type: "array", items: { type: "object", properties: {
-      owner: { type: "string", enum: ["Codex", "Claude"] },
+      owner: { type: "string", enum: ["Codex"] },
       problem: { type: "string" }, evidence: { type: "string" }, proposedFix: { type: "string" },
     }, required: ["owner", "problem", "evidence", "proposedFix"], additionalProperties: false } },
   }, required: ["verdict", "findings"], additionalProperties: false,
@@ -326,34 +324,46 @@ async function cmdAudit() {
   if (status.slug !== slug || !lib.treeExists(repoRoot, status.startTree)) throw new Usage("Run begin before any task edits so the audit includes all phases.");
   if (Object.entries(gateInputs()).some(([key, hash]) => status.inputs?.[key] !== hash)) throw new Usage("Plan or verify.json changed since begin; resolve the task baseline before auditing.");
   if (plan.phases.some((phase) => status.phases?.[phase.id]?.verdict !== "PASS")) throw new Usage("Every backend phase must pass verification before the final audit.");
+  const useCodex = plan.phases.length > 0 && needsPlanReview(plan);
+  const auditor = useCodex ? "Codex" : "Claude";
+  if (plan.meta.ui === "yes" && !/^UI AUDIT:\s*PASS\s*$/m.test(readFile(taskFile("final-ui-audit.md")))) throw new Usage("Complete the Playwright UI audit and write UI AUDIT: PASS in final-ui-audit.md before the code audit.");
+  if (!useCodex && !/^QA: PASS[ \t]*\r?$/m.test(readFile(taskFile("final-qa.md")))) throw new Usage("Complete final QA and write QA: PASS in final-qa.md before the code audit.");
   const current = snapshot();
   const head = lib.gitOut(repoRoot, ["rev-parse", "--verify", "HEAD"]);
   const index = lib.gitOut(repoRoot, ["diff", "--cached", "--binary"]);
   const previous = readJson(taskFile("code-audit.json"));
-  if (previous?.verdict === "PASS" && previous.base === status.startTree && previous.tree === current && previous.planHash === gateInputs()["the plan"] && previous.configHash === gateInputs()["verify.json"]) {
+  if (previous?.verdict === "PASS" && previous.auditor === auditor && previous.base === status.startTree && previous.tree === current && previous.planHash === gateInputs()["the plan"] && previous.configHash === gateInputs()["verify.json"]) {
     console.log("CODE AUDIT: PASS (current snapshot already reviewed)");
     return 0;
   }
-  if ((status.auditAttempts || 0) >= maxReworks + 1) throw new Stop("stuck", "Code audit still needs rework after two retries; see code-audit.md.");
+  if (useCodex && (status.auditAttempts || 0) >= maxReworks + 1) throw new Stop("stuck", "Code audit still needs rework after two retries; see code-audit.md.");
   const gate = await runGates({ id: "final", gates: plan.phases.flatMap((phase) => phase.gates) });
   if (!gate.ok) throw new Stop("failed", `Final checks failed: ${gate.gate}\n${gate.summary}`);
-  if (plan.meta.ui === "yes" && !/^UI AUDIT:\s*PASS\s*$/m.test(readFile(taskFile("final-ui-audit.md")))) throw new Usage("Complete the Playwright UI audit and write UI AUDIT: PASS in final-ui-audit.md before the code audit.");
-  const diff = lib.diffText(repoRoot, status.startTree, current);
   fs.mkdirSync(lib.taskVerifyDir(repoRoot, slug), { recursive: true });
-  fs.writeFileSync(taskFile("task.diff"), diff);
   fs.rmSync(taskFile("code-audit.json"), { force: true });
-  setStatus({ auditAttempts: (status.auditAttempts || 0) + 1 });
-  const result = await runCodeAudit(`Independently audit the entire implementation against ${planRel}. Read the plan, ${taskFileRel("task.diff")} and relevant source files. The diff covers all task phases, including committed backend work and Claude frontend work, and excludes pre-existing user changes. Do not edit files, commit or run commands that modify the project. Report only concrete defects with file:line evidence and failing scenarios, including security, correctness and missing risky tests. Assign backend/functions/scraping fixes to Codex and frontend fixes to Claude. No style findings. All findings require fixes; return PASS only with no findings. Checks already ran. Baseline failures: ${gate.preexisting.join(", ") || "none"}.`);
-  saveOutput("code-audit", { stdout: result.text });
-  const reviewed = result.structured;
-  const valid = !result.error && result.status === 0 && ["PASS", "NEEDS REWORK"].includes(reviewed?.verdict) && Array.isArray(reviewed.findings)
-    && reviewed.findings.every((item) => item && ["Codex", "Claude"].includes(item.owner) && ["problem", "evidence", "proposedFix"].every((key) => typeof item[key] === "string" && item[key].trim()));
-  if (!valid) throw new Stop("failed", "Codex code audit failed or returned invalid findings; see the code-audit output log. No passing audit was recorded.");
+  let reviewed = { verdict: "PASS", findings: [] };
+  if (useCodex) {
+    const trees = [status.startTree, current];
+    const files = run("git", ["diff", "--no-renames", "--name-only", "-z", ...trees, "--", ".", ...lib.workflowPaths]);
+    if (files.status !== 0) throw new Stop("failed", `Could not list audit files: ${files.error?.message || files.stderr}`);
+    const backend = files.stdout.split("\0").filter((file) => file && !lib.frontendPattern.test(file));
+    const diff = backend.length ? run("git", ["diff", "--no-renames", ...trees, "--", ...backend.map((file) => `:(literal)${file}`)]) : { status: 0, stdout: "" };
+    if (diff.status !== 0) throw new Stop("failed", `Could not build the backend audit diff: ${diff.error?.message || diff.stderr}`);
+    fs.writeFileSync(taskFile("task.diff"), diff.stdout);
+    setStatus({ auditAttempts: (status.auditAttempts || 0) + 1 });
+    const result = await runCodeAudit(`Audit the backend implementation against ${planRel}. Read the plan, ${taskFileRel("task.diff")} and relevant backend source files. The diff covers all backend phases, including committed work, and excludes pre-existing user changes. Frontend work belongs to Claude and is out of scope. Do not edit files, commit or run commands that modify the project. Report only concrete defects with file:line evidence and failing scenarios, including security, correctness and missing risky tests. Assign every finding to Codex. No style findings. All findings require fixes; return PASS only with no findings. Checks already ran. Baseline failures: ${gate.preexisting.join(", ") || "none"}.`);
+    saveOutput("code-audit", { stdout: result.text });
+    reviewed = result.structured;
+    const valid = !result.error && result.status === 0 && ["PASS", "NEEDS REWORK"].includes(reviewed?.verdict) && Array.isArray(reviewed.findings)
+      && reviewed.findings.every((item) => item?.owner === "Codex" && ["problem", "evidence", "proposedFix"].every((key) => typeof item[key] === "string" && item[key].trim()));
+    if (!valid) throw new Stop("failed", "Codex code audit failed or returned invalid findings; see the code-audit output log. No passing audit was recorded.");
+  }
   const unchanged = snapshot() === current && lib.gitOut(repoRoot, ["rev-parse", "--verify", "HEAD"]) === head && lib.gitOut(repoRoot, ["diff", "--cached", "--binary"]) === index;
   const verdict = reviewed.verdict === "PASS" && !reviewed.findings.length && unchanged ? "PASS" : "NEEDS REWORK";
-  const report = { ...reviewed, verdict, base: status.startTree, tree: current, planHash: gateInputs()["the plan"], configHash: gateInputs()["verify.json"], at: new Date().toISOString() };
+  const report = { ...reviewed, auditor, verdict, base: status.startTree, tree: current, planHash: gateInputs()["the plan"], configHash: gateInputs()["verify.json"], at: new Date().toISOString() };
   fs.writeFileSync(taskFile("code-audit.json"), JSON.stringify(report, null, 2) + "\n");
-  fs.writeFileSync(taskFile("code-audit.md"), `# Codex code audit\n\n${reviewed.findings.map((item) => `- ${item.owner}: ${item.problem}\n  Evidence: ${item.evidence}\n  Fix: ${item.proposedFix}`).join("\n")}\n${unchanged ? "" : "Working tree changed during audit; review again.\n"}\nCODE AUDIT: ${verdict}\n`);
+  const findings = reviewed.findings.map((item) => `- ${item.owner}: ${item.problem}\n  Evidence: ${item.evidence}\n  Fix: ${item.proposedFix}`).join("\n");
+  fs.writeFileSync(taskFile("code-audit.md"), `# ${auditor} code audit\n\n${useCodex ? findings : "Final QA: final-qa.md"}\n${unchanged ? "" : "Working tree changed during audit; review again.\n"}\nCODE AUDIT: ${verdict}\n`);
   setStatus({ auditVerdict: verdict });
   console.log(readFile(taskFile("code-audit.md")));
   return verdict === "PASS" ? 0 : exitCodes.rework;
@@ -553,7 +563,7 @@ function waitSummary(current, codexMessage = "") {
   if (current.state === "paused") {
     lines.push(`\nClaude: review the passing phase and ask for explicit approval to commit it. Once the commit succeeds, run this without asking, then start wait again:\nNext phase: node .codex/autopilot.js handoff ${planRel} --phase ${current.nextPhase}`);
   } else if (current.state === "done") {
-    lines.push(`\nNext (Claude): read the reports and spot-check the diff${plan.meta.ui === "yes" ? ", then build the frontend (## Frontend (Claude)) and audit it with Playwright" : ""}, run the QA pass and the required autopilot.js audit, then write the task summary and report to the user.`);
+    lines.push(`\nNext (Claude): read the last phase's alignment report and spot-check the diff${plan.meta.ui === "yes" ? ", then build the frontend (## Frontend (Claude)) and audit it with Playwright" : ""}. Write final-qa.md after the full QA pass, run autopilot.js audit${plan.phases.length && needsPlanReview(plan) ? " for Codex backend review" : " to record Claude's QA"} and write the task summary.`);
   } else {
     lines.push(`\nNext (Claude): explain why it stopped. After a fix, send it back with: node .codex/autopilot.js handoff ${planRel} --phase ${current.phase || plan.phases[0].id} --continue`);
   }
