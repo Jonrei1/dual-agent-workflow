@@ -98,6 +98,19 @@ function taskVerifyDir(repoRoot, slug) {
   return path.join(repoRoot, ".codex", "verify", slug || "_untasked");
 }
 
+function auditAuditor(meta, phases) {
+  return phases.length && (meta.review === "codex" || meta.risk === "high") ? "Codex" : "Claude";
+}
+
+function auditMatches(audit, auditor, base, tree, inputs) {
+  return audit?.verdict === "PASS" && audit.auditor === auditor && audit.base === base && audit.tree === tree
+    && audit.planHash === inputs["the plan"] && audit.configHash === inputs["verify.json"];
+}
+
+function gateInputs(repoRoot, plan) {
+  return { "the plan": fileHash(path.join(repoRoot, plan)), "verify.json": fileHash(path.join(repoRoot, ".codex", "verify.json")) };
+}
+
 function readJsonFile(file) {
   try {
     return JSON.parse(fs.readFileSync(file, "utf8"));
@@ -970,6 +983,9 @@ module.exports = {
   changedFiles,
   diffText,
   taskVerifyDir,
+  auditAuditor,
+  auditMatches,
+  gateInputs,
   verifyConfig,
   frontmatter,
   parsePhases,

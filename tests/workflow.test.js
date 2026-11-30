@@ -693,7 +693,14 @@ test("normal-risk backend execution requires final Claude QA and makes no Codex 
   assert.strictEqual(JSON.parse(read(dir, ".codex/autopilot/status.json")).auditAttempts || 0, 0);
   assert.deepStrictEqual(completion(dir, { hook_event_name: "Stop" }), {});
   assert.strictEqual(step(dir, ["phase", "1"], env).status, 0);
-  assert.strictEqual(JSON.parse(read(dir, ".codex/autopilot/status.json")).startTree, closed.startTree);
+  const reopened = JSON.parse(read(dir, ".codex/autopilot/status.json"));
+  assert.strictEqual(reopened.startTree, closed.startTree);
+  assert.strictEqual(reopened.phases["1"], undefined);
+  assert.match(step(dir, ["close"], env).stderr, /every phase must pass verification/i);
+  assert.match(step(dir, ["audit"], env).stderr, /every backend phase must pass verification/i);
+  assert.ok(!fs.existsSync(path.join(dir, ".codex/verify/fix-label/code-audit.json")));
+  assert.strictEqual(step(dir, ["verify", "1"], env).status, 0);
+  assert.match(step(dir, ["audit"], env).stderr, /final-qa\.md/);
 });
 
 test("begin reuses a task branch from the remote default and leaves other branches alone", () => {
@@ -742,8 +749,30 @@ test("Claude's commit gate requires a current audit on a non-default branch", ()
     assert.strictEqual(denied.permissionDecision, "deny");
     assert.match(denied.permissionDecisionReason, /node \.codex\/autopilot\.js audit '\.codex\/plans\/fix-label\.md'/);
   }
-  write(dir, ".codex/verify/fix-label/code-audit.json", JSON.stringify({ verdict: "PASS", tree: lib.snapshot(dir) }));
+  write(dir, "src/label.js", "exports.label = 'staged';\n");
+  git(dir, "add", "--", "src/label.js");
+  write(dir, "src/label.js", "exports.label = 'audited';\n");
+  const plan = ".codex/plans/fix-label.md";
+  const auditFile = ".codex/verify/fix-label/code-audit.json";
+  const audit = { verdict: "PASS", auditor: "Claude", base: started.startTree, tree: lib.snapshot(dir),
+    planHash: lib.fileHash(path.join(dir, plan)), configHash: lib.fileHash(path.join(dir, ".codex/verify.json")) };
+  write(dir, auditFile, JSON.stringify(audit));
   assert.strictEqual(hook(), undefined);
+  assert.strictEqual(hook('git commit --only -m "verified" -m "Co-Authored-By: Reviewer <reviewer@example.com>" -- src/label.js'), undefined);
+  assert.match(hook('git commit -m "uses staged content"').permissionDecisionReason, /standalone git commit --only/);
+  assert.match(hook('git switch main && git commit --only -m "change" -- src/label.js').permissionDecisionReason, /standalone git commit --only/);
+  assert.match(hook('git commit --only -m "$(echo change)" -- src/label.js').permissionDecisionReason, /standalone git commit --only/);
+  const typographicQuotes = 'git commit --only -m "subject\u201d -- src/label.js ; Write-Output \u201ctail" -- src/label.js';
+  assert.match(hook(typographicQuotes).permissionDecisionReason, /standalone git commit --only/);
+  for (const file of [plan, ".codex/verify.json"]) {
+    const original = read(dir, file);
+    write(dir, file, `${original}\n`);
+    assert.match(hook().permissionDecisionReason, /passing audit is stale/);
+    write(dir, file, original);
+  }
+  write(dir, auditFile, JSON.stringify({ ...audit, base: audit.tree }));
+  assert.match(hook().permissionDecisionReason, /passing audit is stale/);
+  write(dir, auditFile, JSON.stringify(audit));
   git(dir, "switch", "main");
   assert.match(hook().permissionDecisionReason, /Switch to a task branch/);
   git(dir, "switch", started.branch);
@@ -878,6 +907,51 @@ test("audit findings cannot pass, remain assigned to their implementer and stop 
   assert.strictEqual(resumed.startTree, stuck.startTree);
   assert.deepStrictEqual(resumed.phases, stuck.phases);
   assert.strictEqual(resumed.auditVerdict, "PASS");
+});
+
+test("audit retry recovers an interrupted lock takeover and keeps live owners", async () => {
+  const dir = gateRepo("", highRiskGatePlan);
+  assert.strictEqual(step(dir, ["begin"]).status, 0);
+  assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
+  write(dir, "src/label.js", "exports.label = 'right';\n");
+  assert.strictEqual(step(dir, ["verify", "1"], fakeClaude().env).status, 0);
+  const statusFile = ".codex/autopilot/status.json";
+  const active = { ...JSON.parse(read(dir, statusFile)), state: "done", step: "audit", auditAttempts: 3 };
+  write(dir, statusFile, JSON.stringify(active));
+  const lockFile = ".codex/autopilot/execution.lock";
+  const lock = { pid: process.pid, plan: active.plan, command: "audit" };
+  write(dir, lockFile, JSON.stringify(lock));
+  const codex = fakeCodex();
+  const busy = step(dir, ["audit", "--retry"], codex.env);
+  assert.strictEqual(busy.status, 1);
+  assert.match(busy.stderr, /already active/);
+  assert.deepStrictEqual(JSON.parse(read(dir, lockFile)), lock);
+  const stopped = spawn(process.execPath, ["-e", ""]);
+  await new Promise((resolve, reject) => { stopped.once("close", resolve); stopped.once("error", reject); });
+  write(dir, lockFile, JSON.stringify({ ...lock, pid: stopped.pid }));
+  write(dir, `${lockFile}.recovery`, "");
+  const retried = step(dir, ["audit", "--retry"], codex.env);
+  assert.strictEqual(retried.status, 0, retried.stdout + retried.stderr);
+  assert.match(retried.stdout, /Recovered the execution lock/);
+  const resumed = JSON.parse(read(dir, statusFile));
+  assert.strictEqual(resumed.state, "running");
+  assert.strictEqual(resumed.startTree, active.startTree);
+  assert.deepStrictEqual(resumed.phases, active.phases);
+  assert.strictEqual(resumed.auditAttempts, 1);
+
+  const ownerFile = `${lockFile}/execution-owner-live.json`;
+  write(dir, ownerFile, JSON.stringify(lock));
+  assert.match(step(dir, ["audit", "--retry"], codex.env).stderr, /already active/);
+  assert.deepStrictEqual(JSON.parse(read(dir, ownerFile)), lock);
+  write(dir, ownerFile, JSON.stringify({ ...lock, pid: stopped.pid }));
+  const recoveredOwner = step(dir, ["audit", "--retry"], codex.env);
+  assert.strictEqual(recoveredOwner.status, 0, recoveredOwner.stdout + recoveredOwner.stderr);
+  assert.match(recoveredOwner.stdout, /Recovered the execution lock/);
+
+  fs.mkdirSync(path.join(dir, lockFile));
+  const recoveredEmpty = step(dir, ["audit", "--retry"], codex.env);
+  assert.strictEqual(recoveredEmpty.status, 0, recoveredEmpty.stdout + recoveredEmpty.stderr);
+  assert.ok(!fs.existsSync(path.join(dir, lockFile)));
 });
 
 test("frontend-only plans require Playwright and Claude QA even with review: codex", () => {

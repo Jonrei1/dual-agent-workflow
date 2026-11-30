@@ -363,22 +363,23 @@ async function cmdAudit() {
   const plan = readPlan();
   assertPlanValid(plan);
   if (status.slug !== slug || !lib.treeExists(repoRoot, status.startTree)) throw new Usage("Run begin before any task edits so the audit includes all phases.");
-  if (Object.entries(gateInputs()).some(([key, hash]) => status.inputs?.[key] !== hash)) throw new Usage("Plan or verify.json changed since begin; resolve the task baseline before auditing.");
+  const inputs = gateInputs();
+  if (Object.entries(inputs).some(([key, hash]) => status.inputs?.[key] !== hash)) throw new Usage("Plan or verify.json changed since begin; resolve the task baseline before auditing.");
   if (plan.phases.some((phase) => status.phases?.[phase.id]?.verdict !== "PASS")) throw new Usage("Every backend phase must pass verification before the final audit.");
-  const useCodex = plan.phases.length > 0 && needsPlanReview(plan);
-  const auditor = useCodex ? "Codex" : "Claude";
+  const auditor = lib.auditAuditor(plan.meta, plan.phases);
+  const useCodex = auditor === "Codex";
   if (plan.meta.ui === "yes" && !/^UI AUDIT:\s*PASS\s*$/m.test(readFile(taskFile("final-ui-audit.md")))) throw new Usage("Complete the Playwright UI audit and write UI AUDIT: PASS in final-ui-audit.md before the code audit.");
   if (!useCodex && !/^QA: PASS[ \t]*\r?$/m.test(readFile(taskFile("final-qa.md")))) throw new Usage("Complete final QA and write QA: PASS in final-qa.md before the code audit.");
   if (flags.has("--retry")) {
-    const auditStopped = ["stuck", "failed"].includes(status.state)
-      && (["audit", "audited"].includes(status.step) || /^Code audit still needs rework/.test(status.reason || ""));
+    const auditStopped = status.step === "audit" || (["stuck", "failed"].includes(status.state)
+      && (status.step === "audited" || /^Code audit still needs rework/.test(status.reason || "")));
     setStatus({ auditAttempts: 0, ...(auditStopped ? { state: "running", reason: "" } : {}) });
   }
   const current = snapshot();
   const head = lib.gitOut(repoRoot, ["rev-parse", "--verify", "HEAD"]);
   const index = lib.gitOut(repoRoot, ["diff", "--cached", "--binary"]);
   const previous = readJson(taskFile("code-audit.json"));
-  if (previous?.verdict === "PASS" && previous.auditor === auditor && previous.base === status.startTree && previous.tree === current && previous.planHash === gateInputs()["the plan"] && previous.configHash === gateInputs()["verify.json"]) {
+  if (lib.auditMatches(previous, auditor, status.startTree, current, inputs)) {
     console.log("CODE AUDIT: PASS (current snapshot already reviewed)");
     return 0;
   }
@@ -390,7 +391,7 @@ async function cmdAudit() {
   const heartbeat = setInterval(() => setStatus({ heartbeat: new Date().toISOString() }), waitTiming.pollMs);
   const progress = setInterval(() => log("Final code audit still running."), 60 * 1000);
   try {
-    return await finishAudit(plan, useCodex, auditor, { current, head, index });
+    return await finishAudit(plan, useCodex, auditor, { current, head, index, inputs });
   } catch (error) {
     setStatus({ step: "audited", auditVerdict: "FAILED", heartbeat: new Date().toISOString() });
     throw error;
@@ -400,7 +401,7 @@ async function cmdAudit() {
   }
 }
 
-async function finishAudit(plan, useCodex, auditor, { current, head, index }) {
+async function finishAudit(plan, useCodex, auditor, { current, head, index, inputs }) {
   const gate = await runGates({ id: "final", gates: plan.phases.flatMap((phase) => phase.gates) });
   if (!gate.ok) throw new Stop("failed", `Final checks failed: ${gate.gate}\n${gate.summary}`);
   fs.mkdirSync(lib.taskVerifyDir(repoRoot, slug), { recursive: true });
@@ -417,9 +418,10 @@ async function finishAudit(plan, useCodex, auditor, { current, head, index }) {
     setStatus({ auditAttempts: (status.auditAttempts || 0) + 1 });
     reviewed = await runCodeAudit(`Audit the backend implementation against ${planRel}. Read the plan, ${taskFileRel("task.diff")} and relevant backend source files. The diff covers all backend phases, including committed work, and excludes pre-existing user changes. Frontend work belongs to Claude and is out of scope. Do not edit files, commit or run commands that modify the project. Report only concrete defects with file:line evidence and failing scenarios, including security, correctness and missing risky tests. Assign every finding to Codex. No style findings. All findings require fixes; return PASS only with no findings. Checks already ran. Baseline failures: ${gate.preexisting.join(", ") || "none"}.`);
   }
-  const unchanged = snapshot() === current && lib.gitOut(repoRoot, ["rev-parse", "--verify", "HEAD"]) === head && lib.gitOut(repoRoot, ["diff", "--cached", "--binary"]) === index;
+  const unchanged = snapshot() === current && lib.gitOut(repoRoot, ["rev-parse", "--verify", "HEAD"]) === head && lib.gitOut(repoRoot, ["diff", "--cached", "--binary"]) === index
+    && Object.entries(gateInputs()).every(([key, hash]) => inputs[key] === hash);
   const verdict = reviewed.verdict === "PASS" && !reviewed.findings.length && unchanged ? "PASS" : "NEEDS REWORK";
-  const report = { ...reviewed, auditor, verdict, base: status.startTree, tree: current, planHash: gateInputs()["the plan"], configHash: gateInputs()["verify.json"], at: new Date().toISOString() };
+  const report = { ...reviewed, auditor, verdict, base: status.startTree, tree: current, planHash: inputs["the plan"], configHash: inputs["verify.json"], at: new Date().toISOString() };
   fs.writeFileSync(taskFile("code-audit.json"), JSON.stringify(report, null, 2) + "\n");
   const findings = reviewed.findings.map((item) => `- ${item.owner}: ${item.problem}\n  Evidence: ${item.evidence}\n  Fix: ${item.proposedFix}`).join("\n");
   fs.writeFileSync(taskFile("code-audit.md"), `# ${auditor} code audit\n\n${useCodex ? findings : "Final QA: final-qa.md"}\n${unchanged ? "" : "Working tree changed during audit; review again.\n"}\nCODE AUDIT: ${verdict}\n`);
@@ -483,7 +485,7 @@ function requireActive() {
 // Hashes of what decides whether a gate passes: the plan and .codex/verify.json. They're
 // recorded at `begin`, and a later change stops the run.
 function gateInputs() {
-  return { "the plan": lib.fileHash(path.join(repoRoot, planRel)), "verify.json": lib.fileHash(path.join(repoRoot, ".codex", "verify.json")) };
+  return lib.gateInputs(repoRoot, planRel);
 }
 
 // ---- handoff: execute the plan in headless Codex ----
@@ -506,15 +508,70 @@ function recordHandoff(via, thread, message, session = {}) {
 }
 
 function executionLock() {
-  const file = path.join(runDir, "execution.lock");
-  let lock;
-  try { lock = fs.openSync(file, "wx"); }
-  catch (error) {
-    if (error.code === "EEXIST") throw new Usage("A Codex dispatch or audit is already active. Wait for it; do not dispatch twice. If its process crashed, inspect execution.lock before removing it.");
-    throw error;
+  const lock = path.join(runDir, "execution.lock");
+  const busy = new Usage("A Codex dispatch or audit is already active. Wait for it; do not dispatch twice. If its process crashed, inspect execution.lock before removing it.");
+  const pending = fs.mkdtempSync(path.join(runDir, "execution-owner-"));
+  const ownerName = `${path.basename(pending)}.json`;
+  const claim = () => {
+    // Windows can replace a legacy lock file when renaming a directory.
+    const existing = fs.lstatSync(lock, { throwIfNoEntry: false });
+    if (existing && !existing.isDirectory()) return false;
+    try { fs.renameSync(pending, lock); return true; }
+    catch (error) {
+      if (!["EEXIST", "ENOTEMPTY", "ENOTDIR", "EISDIR", "EPERM"].includes(error.code)) throw error;
+      return false;
+    }
+  };
+  let claimed = false;
+  try {
+    // Publish complete owner metadata in one rename. Every owner has a distinct filename.
+    fs.writeFileSync(path.join(pending, ownerName), JSON.stringify({ pid: process.pid, plan: planRel, command }));
+    claimed = claim();
+    if (!claimed) {
+      if (command !== "audit" || !flags.has("--retry") || status.slug !== slug) throw busy;
+      recoverExecutionLock(lock, busy);
+      claimed = claim();
+      if (!claimed) throw busy;
+      log("Recovered the execution lock left by the interrupted audit.");
+    }
+  } finally {
+    if (!claimed) releaseExecutionLock(pending, ownerName);
   }
-  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, plan: planRel }));
-  return () => { fs.closeSync(lock); fs.rmSync(file, { force: true }); };
+  return () => releaseExecutionLock(lock, ownerName);
+}
+
+function releaseExecutionLock(lock, ownerName) {
+  if (ownerName) fs.rmSync(path.join(lock, ownerName), { force: true });
+  try { fs.rmdirSync(lock); }
+  catch (error) {
+    // A concurrent retry may have removed the empty directory and published its own owner.
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+  }
+}
+
+function recoverExecutionLock(lock, busy) {
+  let owners;
+  try { owners = fs.readdirSync(lock); }
+  catch (error) {
+    if (error.code === "ENOENT") return;
+    if (error.code !== "ENOTDIR") throw error;
+  }
+  if (owners?.length === 0) return releaseExecutionLock(lock);
+  const ownerName = owners?.[0];
+  if (owners && (owners.length !== 1 || !/^execution-owner-[\w-]+\.json$/.test(ownerName))) throw busy;
+  const owner = readJson(ownerName ? path.join(lock, ownerName) : lock);
+  if (owner?.plan !== planRel || (owner.command !== "audit" && (owner.command || status.step !== "audit"))
+      || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw busy;
+  try { process.kill(owner.pid, 0); }
+  catch (error) {
+    if (error.code !== "ESRCH") throw busy;
+    if (ownerName) return releaseExecutionLock(lock, ownerName);
+    // Legacy locks were regular files. Unlink cannot remove a replacement lock directory.
+    try { fs.unlinkSync(lock); }
+    catch (error) { if (error.code !== "ENOENT") throw busy; }
+    return;
+  }
+  throw busy;
 }
 
 function describeSession(session) {
@@ -780,7 +837,13 @@ async function cmdPhase(id = phaseArg) {
   requireActive();
   const phase = findPhase(id);
   const phaseBase = snapshot();
-  setStatus({ phase: phase.id, step: "implement", attempt: 0, gateFailures: 0, phaseBase });
+  const phases = { ...status.phases };
+  if (phases[phase.id]) {
+    fs.rmSync(taskFile("final-qa.md"), { force: true });
+    fs.rmSync(taskFile("code-audit.json"), { force: true });
+    delete phases[phase.id];
+  }
+  setStatus({ phase: phase.id, phases, step: "implement", attempt: 0, gateFailures: 0, phaseBase, auditVerdict: null });
   log(`--- phase ${phase.id}: ${phase.title} (starting snapshot ${phaseBase.slice(0, 7)})`);
   console.log(`Implement phase ${phase.id}, then run: node .codex/autopilot.js verify ${planRel} ${phase.id}`);
   console.log(`If you can't finish it within its scope, run: node .codex/autopilot.js stop ${planRel} --reason "<what blocks it>"`);

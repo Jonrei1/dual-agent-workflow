@@ -92,7 +92,7 @@ Reply in caveman mode when installed (/caveman); code, commits, plans, reports a
 <!-- /only -->
 - Before every git commit (phase, frontend, QA fix or retry), show the files, diff summary and proposed message; ask with AskUserQuestion and wait for explicit approval. Prior approval never covers another commit.
 <!-- only:dual -->
-- After the final audit passes for the current tree, propose one commit per phase on the task branch. Ask for approval for each and use git commit --only. Explain shared files before approval if phases overlap. The user merges the task branch.
+- After the final audit passes for the current tree, propose one commit per phase on the task branch. Ask for approval for each and run git commit --only as a standalone command in the task worktree. Explain shared files before approval if phases overlap. The user merges the task branch.
 <!-- /only -->
 <!-- only:claude -->
 - Approving a commit also approves the next phase: once the commit succeeds, start the next phase in the same turn. Don't end the turn, summarize or ask to continue in between; stop only for the next commit approval, a failure or the end of the plan.
