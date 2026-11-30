@@ -8,7 +8,7 @@ CLAUDE.local.md and .codex/workflow/CODEX.md are hidden through .git/info/exclud
 Plans, reports, summaries and rules are local: .codex/plans/, .codex/verify/, .codex/tasks/ and
 CLAUDE.local.md are hidden through .git/info/exclude.
 <!-- /only -->
-Never add them to git or .gitignore. Claude prepares each passing phase for a commit and always asks approval before git commit; never stash or push.
+Never add them to git or .gitignore. Claude prepares each passing phase for a commit and always asks approval before git commit; never stash or push. Web docs and references: run `codex --search exec --sandbox read-only --ephemeral --skip-git-repo-check -o <scratchpad>/web-<topic>.md "<question; cite URLs>"` with run_in_background and the description "Codex web search: <query>", one new file per lookup, and read it only after codex exits 0; if codex is missing or fails, use WebSearch (after that Codex search fails, as "codex-failed: <the same query>"). WebFetch for a known URL is fine.
 <!-- only:dual -->
 One run per clone/worktree. Before editing or handing off, record HEAD and staged/unstaged changes in .codex/tasks/<slug>-base.md.
 

@@ -75,7 +75,7 @@ test("single-agent rules are short, carry nothing about the absent agent and spe
   assert.ok(claude.trimEnd().split("\n").length <= 85);
   assert.ok(/```md\n([\s\S]*?)```/.exec(claude)[1].trimEnd().split("\n").length <= 25);
   assert.doesNotMatch(claude, /handoff|autopilot\.js (review|wait)|Codex implements|<!-- only/);
-  for (const term of ["graphify query \"<specific question>\" --budget 800", "caveman", "/ponytail-review", "Before every git commit", "Approving a commit also approves the next phase", "git commit --only", "final-ui-audit.md", "mcp__playwright-headed__*"]) assert.ok(claude.includes(term), term);
+  for (const term of ["graphify query \"<specific question>\" --budget 800", "codex --search exec", "caveman", "/ponytail-review", "Before every git commit", "Approving a commit also approves the next phase", "git commit --only", "final-ui-audit.md", "mcp__playwright-headed__*"]) assert.ok(claude.includes(term), term);
   const codex = forMode(read(path.join(templates, "AGENTS.codex.md")), "codex");
   assert.doesNotMatch(codex, /Claude|handoff|<!-- only|Never run git commit/);
   for (const term of ["This project uses Codex alone", "wait for explicit approval", "without asking to continue", "once,\n     on the last phase", "$caveman:caveman", "$ponytail:ponytail", "graphify query \"<specific question>\" --budget 800", "git commit --only", "final-ui-audit.md", "taste-skill"]) assert.ok(codex.includes(term), term);

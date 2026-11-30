@@ -6,5 +6,7 @@
     "name": "Jonrei",
     "url": "https://github.com/Jonrei1"
   },
-  "repository": "https://github.com/Jonrei1/dual-agent-workflow"
+  "repository": "https://github.com/Jonrei1/dual-agent-workflow",
+  "hooks": "./hooks/band.json",
+  "types": "./hooks/band/types.d.ts"
 }
