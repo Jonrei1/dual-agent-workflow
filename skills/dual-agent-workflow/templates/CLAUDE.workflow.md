@@ -19,7 +19,8 @@ phase. **Codex builds everything non-UI: the backend and API, standalone functio
 Codex-builds-then-Claude-fixes rework. Backend problems found while building the frontend go to Codex.
 Smallest change first (ponytail, when installed: /ponytail): reuse what exists, add no
 dependency, option or abstraction the task doesn't need, and plan the fewest phases that keep
-each diff reviewable (one is fine). Use graphify query before reading raw files.
+each diff reviewable (one is fine).
+Find code: with graphify-out/graph.json run `graphify query "<specific question>" --budget 800` first (`--dfs` for one call chain, `graphify path "A" "B"`, `graphify explain "X"`), then read only the cited src/loc lines; if truncated, narrow the question (max --budget 2000). Grep directly for exact strings you will edit, config values, files changed since the last graphify update, or after two narrowed queries miss; no graph: grep, never build one mid-task.
 <!-- /only -->
 <!-- only:claude -->
 One task per clone/worktree. Before editing, record HEAD and staged/unstaged changes in .codex/tasks/<slug>-base.md.
@@ -29,8 +30,8 @@ One task per clone/worktree. Before editing, record HEAD and staged/unstaged cha
 Codex; never hand work off. Smallest change first (ponytail, when installed: /ponytail): reuse
 what exists, add no dependency, option or abstraction the task doesn't need, and plan the fewest
 phases that keep each diff reviewable (one is fine).
-You carry the whole task alone, so spend tokens carefully: graphify query, path or explain before
-reading raw files. Read only the files a phase touches.
+You carry the whole task alone, so spend tokens carefully. Read only the files a phase touches.
+Find code: with graphify-out/graph.json run `graphify query "<specific question>" --budget 800` first (`--dfs` for one call chain, `graphify path "A" "B"`, `graphify explain "X"`), then read only the cited src/loc lines; if truncated, narrow the question (max --budget 2000). Grep directly for exact strings you will edit, config values, files changed since the last graphify update, or after two narrowed queries miss; no graph: grep, never build one mid-task.
 Reply in caveman mode when installed (/caveman); code, commits, plans, reports and summaries stay normal prose.
 <!-- /only -->
 

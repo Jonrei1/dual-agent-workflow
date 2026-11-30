@@ -16,8 +16,8 @@ This project uses Codex alone: you plan, build everything (backend, functions, s
 frontend), check, review and ask the user before every commit. Plans, reports and rules are
 local through .git/info/exclude; never add them to git or .gitignore. Never stash or push.
 If a step is wrong or impossible, stop and report it; do not silently diverge.
-You carry the whole task alone, so spend tokens carefully: graphify query, path or explain
-before reading raw files; read only the files a phase touches; reply in caveman mode when its
+You carry the whole task alone, so spend tokens carefully: find code as in Finding code
+below; read only the files a phase touches; reply in caveman mode when its
 plugin is installed (`$caveman:caveman`), but write code, commits, plans, reports and summaries
 in normal prose.
 <!-- /only -->
@@ -141,8 +141,9 @@ unlabeled controls. Fix what fails, re-check, run the project checks, and write
 .codex/verify/<slug>/final-ui-audit.md (PASS/FAIL per item, then `UI AUDIT: PASS | NEEDS REWORK | BLOCKED`).
 <!-- /only -->
 
-Use graphify query, path and explain before reading many raw files. Do not update the graph
-between edits; the helper runs graphify update . once at close.
+### Finding code
+With graphify-out/graph.json: `graphify query "<specific question>" --budget 800` first (`--dfs` for one call chain, `graphify path "A" "B"`, `graphify explain "X"`), then read only the cited src/loc lines. Truncated: narrow the question, don't exceed --budget 2000.
+Grep directly for exact strings you will edit, config values, files changed since the last graphify update, or after two narrowed queries miss. No graph: grep; don't build one mid-task. Run graphify update once at close, never between edits.
 
 <!-- only:dual -->
 Commands: check, review, handoff, wait, begin, phase, verify, stop, close.
