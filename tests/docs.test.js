@@ -85,24 +85,27 @@ test("single-agent rules are short, carry nothing about the absent agent and spe
   assert.doesNotMatch(read(path.join(templates, "codex", "hooks.json")), /hook-guard/);
 });
 
-test("Claude asks approval for every phase commit before continuing, with final QA across commits", () => {
+test("dual mode continues verified phases without commits and asks approval after the final audit", () => {
   const claude = forMode(read(path.join(templates, "CLAUDE.workflow.md")), "dual");
+  const codex = forMode(read(path.join(templates, "AGENTS.codex.md")), "dual");
   assert.match(claude, /handoff .*--phase N/);
   assert.match(claude, /open Codex CLI is discovered and resumed automatically/);
-  assert.match(claude, /Paused \(0\): review the passing phase, ask approval and commit, then handoff --phase/);
-  assert.match(claude, /After the approved commit succeeds, continue automatically in the same turn: run the handoff and start wait without asking\./);
-  assert.match(claude, /Approving a commit also approves the next phase/);
+  assert.match(claude, /Paused \(0\): review the verified phase and leave it uncommitted\. Run handoff --phase for the next id and start wait in the same turn without asking\./);
+  assert.match(codex, /Claude reviews and starts the next handoff without committing/);
+  for (const rules of [claude, codex]) {
+    assert.match(rules, /After the final audit passes.*one commit per phase on the task branch/);
+    assert.match(rules, /The user merges the task branch/);
+  }
   assert.match(claude, /Before every git commit \(phase, frontend, QA fix or retry\)/);
   assert.match(claude, /ask with AskUserQuestion and wait for explicit approval/);
   assert.match(claude, /Prior approval never covers another commit/);
   assert.match(claude, /Never commit failed or unfinished phases/);
   assert.match(claude, /git commit --only/);
   assert.match(claude, /pre-existing user changes, stop and explain/);
-  assert.match(claude, /Rejected or pending approval, or a failed commit, blocks the next handoff/);
-  assert.match(claude, /never bypass hooks or treat silence as approval/);
+  assert.match(claude, /never bypass hooks or treat silence as approval/i);
   assert.match(claude, /skip empty commits/);
-  assert.match(claude, /one full \/ponytail-review from the task baseline through the working tree, including committed phases/);
-  assert.match(claude, /base HEAD and all checkpoint SHAs/);
+  assert.match(claude, /one full \/ponytail-review from the task baseline through the working tree/);
+  assert.match(claude, /base HEAD and all commit SHAs/);
   assert.doesNotMatch(claude, /Never run git commit|\/ponytail-review uncommitted/);
   assert.match(read(path.join(templates, "AGENTS.codex.md")), /Never run git commit, git add, git stash or git push/);
   assert.match(forMode(read(path.join(templates, "plans", "_template.md")), "dual"), /Suggested commit \(Claude proposes after PASS; requires approval\)/);

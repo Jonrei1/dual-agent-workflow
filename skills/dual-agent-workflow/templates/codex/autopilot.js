@@ -14,6 +14,7 @@
 //   node .codex/autopilot.js wait    .codex/plans/<slug>.md      block until the run is done, stuck or failed
 //   node .codex/autopilot.js begin   .codex/plans/<slug>.md      start snapshot, status "running"
 //   node .codex/autopilot.js review  .codex/plans/<slug>.md      read-only Codex plan review before handoff
+//   node .codex/autopilot.js audit   .codex/plans/<slug>.md      final audit [--retry]
 //   node .codex/autopilot.js phase   .codex/plans/<slug>.md <N>  snapshot the phase's starting tree
 //   node .codex/autopilot.js verify  .codex/plans/<slug>.md <N>  gate, then claude-verify.js --run
 //   node .codex/autopilot.js stop    .codex/plans/<slug>.md      Codex can't go on: --reason "<why>" (state stuck)
@@ -28,14 +29,15 @@
 // `wait` watches the Codex session the plan went to: if Codex's turn ends (or the session
 // closes) while the run is still going, it marks the run stuck instead of waiting forever.
 //
-// This helper never commits, stages or pushes. Claude uses one-phase handoffs, reviews and
-// asks approval and commits each passing phase before continuing. Snapshots track diffs (workflow-lib.js).
+// This helper never commits, stages or pushes. Claude verifies one phase at a time and
+// asks approval for commits after the final audit. Snapshots track diffs (workflow-lib.js).
 // Progress: .codex/autopilot/status.json and .codex/autopilot/<slug>.log.
 
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
+const { Worker } = require("node:worker_threads");
 const lib = require("./hooks/workflow-lib");
 
 const valueFlags = new Set(["--thread", "--phase", "--since", "--timeout", "--wait", "--reason"]);
@@ -284,22 +286,40 @@ const auditSchema = {
   }, required: ["verdict", "findings"], additionalProperties: false,
 };
 
-async function runCodeAudit(prompt) {
+// Keep the existing synchronous CLI helpers off the heartbeat's event loop.
+function runAuditCli(method, ...args) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(`
+      const { parentPort, workerData } = require("node:worker_threads");
+      const lib = require(workerData.libPath);
+      parentPort.postMessage(lib[workerData.method](...workerData.args));
+    `, { eval: true, workerData: { libPath: require.resolve("./hooks/workflow-lib"), method, args } });
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", (code) => reject(new Error(`Audit CLI worker exited without a result (${code}).`)));
+  });
+}
+
+async function runVisibleCodeAudit(prompt) {
   const pinned = flagValue("--thread") || lib.verifyConfig(repoRoot).handoff?.thread;
   const found = pinned ? { session: { id: pinned } } : await lib.findCodexSession(repoRoot);
-  if (found.error) throw new Stop("failed", `Cannot reach the open Codex terminal for audit: ${found.error}`);
+  if (found.error) throw new Error(`Cannot reach the open Codex terminal for audit: ${found.error}.`);
   if (!found.session) {
-    console.log("No Codex session is open in this repo; running the read-only audit headlessly.");
-    return lib.runCodexJson(repoRoot, { prompt, schema: auditSchema, dir: lib.taskVerifyDir(repoRoot, slug), name: "code-audit", timeout: callTimeoutMs, env: childEnv });
+    log("No Codex session is open in this repo; running the read-only audit headlessly.");
+    return null;
   }
   const token = require("node:crypto").randomUUID();
   const request = taskFile("code-audit-request.md");
   fs.writeFileSync(request, `${prompt}\nReturn your final answer as AUDIT ${token} followed by one JSON object matching this schema, without Markdown fences:\n${JSON.stringify(auditSchema)}\nDo not run autopilot audit recursively. Do not write any file, including reports.\n`);
   const message = `Perform the read-only code audit described in ${taskFileRel("code-audit-request.md")}. Return the requested AUDIT token and JSON in this terminal. Do not edit any file.`;
-  const queued = runCodex(["queue", "--thread", found.session.id, "--message", message, "--resume"]);
+  const queued = await runAuditCli("runCodex", repoRoot, ["queue", "--thread", found.session.id, "--message", message, "--resume"], { timeout: 60 * 1000, env: childEnv });
   saveOutput("audit-queue", queued);
-  if (queued.error || queued.status !== 0 || /^Error:|failed to resume|resume failed|could not resume/im.test(`${queued.stdout || ""}\n${queued.stderr || ""}`)) throw new Stop("failed", "Could not queue and resume the audit in the open Codex session; no duplicate headless audit was started.");
-  console.log(`Code audit running visibly in Codex session ${describeSession(found.session)}.`);
+  if (queued.error) throw new Error(`Could not queue the visible audit: ${queued.error.message}.`);
+  if (queued.status !== 0 || /^Error:|failed to resume|resume failed|could not resume/im.test(`${queued.stdout || ""}\n${queued.stderr || ""}`)) {
+    log("Could not queue and resume the audit in the open Codex session. Running headlessly.");
+    return null;
+  }
+  log(`Code audit running visibly in Codex session ${describeSession(found.session)}.`);
   const deadline = Date.now() + callTimeoutMs;
   while (Date.now() < deadline) {
     const state = await lib.codexThreadState(found.session.id);
@@ -310,11 +330,32 @@ async function runCodeAudit(prompt) {
       try { structured = JSON.parse(answer); } catch { /* Invalid answers fail closed below. */ }
       return { status: 0, text: state.lastMessage, structured };
     }
-    if (["notLoaded", "missing", "systemError"].includes(state.status)) throw new Stop("failed", `Codex audit terminal became ${state.status}.`);
-    if (state.error) throw new Stop("failed", `Codex audit connection failed: ${state.error}`);
+    if (["notLoaded", "missing", "systemError"].includes(state.status)) throw new Error(`Codex audit terminal became ${state.status}.`);
+    if (state.error) throw new Error(`Codex audit connection failed: ${state.error}`);
     await new Promise((resolve) => setTimeout(resolve, waitTiming.pollMs));
   }
-  throw new Stop("failed", "Codex audit timed out; inspect its terminal before retrying.");
+  throw new Error("Codex audit timed out.");
+}
+
+async function runCodeAudit(prompt) {
+  const headless = () => runAuditCli("runCodexJson", repoRoot, {
+    prompt, schema: auditSchema, dir: lib.taskVerifyDir(repoRoot, slug), name: "code-audit", timeout: callTimeoutMs, env: childEnv,
+  });
+  let attempt = () => runVisibleCodeAudit(prompt);
+  for (let remaining = 1; remaining >= 0; remaining--) {
+    try {
+      const result = (await attempt()) ?? await headless();
+      saveOutput(remaining ? "code-audit" : "code-audit-retry", { stdout: result.text });
+      const reviewed = result.structured;
+      if (!result.error && result.status === 0 && ["PASS", "NEEDS REWORK"].includes(reviewed?.verdict) && Array.isArray(reviewed.findings)
+        && reviewed.findings.every((item) => item?.owner === "Codex" && ["problem", "evidence", "proposedFix"].every((key) => typeof item[key] === "string" && item[key].trim()))) return reviewed;
+      throw new Error(result.error?.message || (result.status === 0 ? "Codex returned invalid findings." : `Codex exited with status ${result.status}.`));
+    } catch (error) {
+      if (!remaining) throw new Stop("failed", `Codex code audit failed after a headless retry: ${error.message} See the code-audit output logs.`);
+      log(`${error.message} Retrying the read-only audit headlessly.`);
+      attempt = headless;
+    }
+  }
 }
 
 async function cmdAudit() {
@@ -328,6 +369,11 @@ async function cmdAudit() {
   const auditor = useCodex ? "Codex" : "Claude";
   if (plan.meta.ui === "yes" && !/^UI AUDIT:\s*PASS\s*$/m.test(readFile(taskFile("final-ui-audit.md")))) throw new Usage("Complete the Playwright UI audit and write UI AUDIT: PASS in final-ui-audit.md before the code audit.");
   if (!useCodex && !/^QA: PASS[ \t]*\r?$/m.test(readFile(taskFile("final-qa.md")))) throw new Usage("Complete final QA and write QA: PASS in final-qa.md before the code audit.");
+  if (flags.has("--retry")) {
+    const auditStopped = ["stuck", "failed"].includes(status.state)
+      && (["audit", "audited"].includes(status.step) || /^Code audit still needs rework/.test(status.reason || ""));
+    setStatus({ auditAttempts: 0, ...(auditStopped ? { state: "running", reason: "" } : {}) });
+  }
   const current = snapshot();
   const head = lib.gitOut(repoRoot, ["rev-parse", "--verify", "HEAD"]);
   const index = lib.gitOut(repoRoot, ["diff", "--cached", "--binary"]);
@@ -337,6 +383,24 @@ async function cmdAudit() {
     return 0;
   }
   if (useCodex && (status.auditAttempts || 0) >= maxReworks + 1) throw new Stop("stuck", "Code audit still needs rework after two retries; see code-audit.md.");
+
+  const auditStartedAt = new Date().toISOString();
+  setStatus({ step: "audit", auditVerdict: null, auditStartedAt, heartbeat: auditStartedAt });
+  log("Final code audit started.");
+  const heartbeat = setInterval(() => setStatus({ heartbeat: new Date().toISOString() }), waitTiming.pollMs);
+  const progress = setInterval(() => log("Final code audit still running."), 60 * 1000);
+  try {
+    return await finishAudit(plan, useCodex, auditor, { current, head, index });
+  } catch (error) {
+    setStatus({ step: "audited", auditVerdict: "FAILED", heartbeat: new Date().toISOString() });
+    throw error;
+  } finally {
+    clearInterval(heartbeat);
+    clearInterval(progress);
+  }
+}
+
+async function finishAudit(plan, useCodex, auditor, { current, head, index }) {
   const gate = await runGates({ id: "final", gates: plan.phases.flatMap((phase) => phase.gates) });
   if (!gate.ok) throw new Stop("failed", `Final checks failed: ${gate.gate}\n${gate.summary}`);
   fs.mkdirSync(lib.taskVerifyDir(repoRoot, slug), { recursive: true });
@@ -351,12 +415,7 @@ async function cmdAudit() {
     if (diff.status !== 0) throw new Stop("failed", `Could not build the backend audit diff: ${diff.error?.message || diff.stderr}`);
     fs.writeFileSync(taskFile("task.diff"), diff.stdout);
     setStatus({ auditAttempts: (status.auditAttempts || 0) + 1 });
-    const result = await runCodeAudit(`Audit the backend implementation against ${planRel}. Read the plan, ${taskFileRel("task.diff")} and relevant backend source files. The diff covers all backend phases, including committed work, and excludes pre-existing user changes. Frontend work belongs to Claude and is out of scope. Do not edit files, commit or run commands that modify the project. Report only concrete defects with file:line evidence and failing scenarios, including security, correctness and missing risky tests. Assign every finding to Codex. No style findings. All findings require fixes; return PASS only with no findings. Checks already ran. Baseline failures: ${gate.preexisting.join(", ") || "none"}.`);
-    saveOutput("code-audit", { stdout: result.text });
-    reviewed = result.structured;
-    const valid = !result.error && result.status === 0 && ["PASS", "NEEDS REWORK"].includes(reviewed?.verdict) && Array.isArray(reviewed.findings)
-      && reviewed.findings.every((item) => item?.owner === "Codex" && ["problem", "evidence", "proposedFix"].every((key) => typeof item[key] === "string" && item[key].trim()));
-    if (!valid) throw new Stop("failed", "Codex code audit failed or returned invalid findings; see the code-audit output log. No passing audit was recorded.");
+    reviewed = await runCodeAudit(`Audit the backend implementation against ${planRel}. Read the plan, ${taskFileRel("task.diff")} and relevant backend source files. The diff covers all backend phases, including committed work, and excludes pre-existing user changes. Frontend work belongs to Claude and is out of scope. Do not edit files, commit or run commands that modify the project. Report only concrete defects with file:line evidence and failing scenarios, including security, correctness and missing risky tests. Assign every finding to Codex. No style findings. All findings require fixes; return PASS only with no findings. Checks already ran. Baseline failures: ${gate.preexisting.join(", ") || "none"}.`);
   }
   const unchanged = snapshot() === current && lib.gitOut(repoRoot, ["rev-parse", "--verify", "HEAD"]) === head && lib.gitOut(repoRoot, ["diff", "--cached", "--binary"]) === index;
   const verdict = reviewed.verdict === "PASS" && !reviewed.findings.length && unchanged ? "PASS" : "NEEDS REWORK";
@@ -364,7 +423,7 @@ async function cmdAudit() {
   fs.writeFileSync(taskFile("code-audit.json"), JSON.stringify(report, null, 2) + "\n");
   const findings = reviewed.findings.map((item) => `- ${item.owner}: ${item.problem}\n  Evidence: ${item.evidence}\n  Fix: ${item.proposedFix}`).join("\n");
   fs.writeFileSync(taskFile("code-audit.md"), `# ${auditor} code audit\n\n${useCodex ? findings : "Final QA: final-qa.md"}\n${unchanged ? "" : "Working tree changed during audit; review again.\n"}\nCODE AUDIT: ${verdict}\n`);
-  setStatus({ auditVerdict: verdict });
+  setStatus({ step: "audited", auditVerdict: verdict, heartbeat: new Date().toISOString() });
   console.log(readFile(taskFile("code-audit.md")));
   return verdict === "PASS" ? 0 : exitCodes.rework;
 }
@@ -394,7 +453,8 @@ function printChecklist(plan) {
 
 function usage() {
   console.error(`usage:
-  node .codex/autopilot.js check|review|audit|begin|close .codex/plans/<slug>.md
+  node .codex/autopilot.js check|review|begin|close .codex/plans/<slug>.md
+  node .codex/autopilot.js audit .codex/plans/<slug>.md [--retry]
   node .codex/autopilot.js handoff .codex/plans/<slug>.md [--phase N | --continue] [--thread <id>] [--print]
   node .codex/autopilot.js wait .codex/plans/<slug>.md [--since <iso>] [--timeout <seconds>]
   node .codex/autopilot.js phase|verify .codex/plans/<slug>.md <N>
@@ -433,7 +493,7 @@ function gateInputs() {
 function handoffMessage() {
   const phase = flagValue("--phase");
   if (flags.has("--continue")) {
-    return `Continue ${planRel}: read .codex/autopilot/status.json and re-run the step that stopped, then carry on. Follow ${lib.codexRulesRel}, section ${phase ? "Single-phase handoff" : "Full plan execution"}.${phase ? ` Resume only phase ${phase} and stop after it passes so Claude can ask approval and commit. If code-audit.md has backend findings, run phase ${phase}, fix those findings within its scope and verify again; preserve the original task baseline.` : ""}`;
+    return `Continue ${planRel}: read .codex/autopilot/status.json and re-run the step that stopped, then carry on. Follow ${lib.codexRulesRel}, section ${phase ? "Single-phase handoff" : "Full plan execution"}.${phase ? ` Resume only phase ${phase} and stop after it passes so Claude can review it. If code-audit.md has backend findings, run phase ${phase}, fix those findings within its scope and verify again; preserve the original task baseline.` : ""}`;
   }
   return phase
     ? `Execute phase ${phase} of ${planRel}. Follow ${lib.codexRulesRel}, section Single-phase handoff. Use phase and verify on the full-execution protocol.`
@@ -561,7 +621,7 @@ function waitSummary(current, codexMessage = "") {
   if (codexMessage) lines.push(`\nCodex's last message:\n${tail(codexMessage.trim(), 1500).replace(/^/gm, "  ")}`);
   const plan = readPlan();
   if (current.state === "paused") {
-    lines.push(`\nClaude: review the passing phase and ask for explicit approval to commit it. Once the commit succeeds, run this without asking, then start wait again:\nNext phase: node .codex/autopilot.js handoff ${planRel} --phase ${current.nextPhase}`);
+    lines.push(`\nClaude: review the passing phase and leave changes in the working tree. Run this without asking, then start wait again:\nNext phase: node .codex/autopilot.js handoff ${planRel} --phase ${current.nextPhase}`);
   } else if (current.state === "done") {
     lines.push(`\nNext (Claude): read the last phase's alignment report and spot-check the diff${plan.meta.ui === "yes" ? ", then build the frontend (## Frontend (Claude)) and audit it with Playwright" : ""}. Write final-qa.md after the full QA pass, run autopilot.js audit${plan.phases.length && needsPlanReview(plan) ? " for Codex backend review" : " to record Claude's QA"} and write the task summary.`);
   } else {
@@ -693,9 +753,17 @@ async function cmdBegin() {
   }
   const plan = readPlan();
   assertPlanValid(plan);
+  let branch = lib.currentBranch(repoRoot);
+  if (lib.isDefaultBranch(repoRoot, branch)) {
+    const taskBranch = `task/${slug}`;
+    const exists = lib.gitOut(repoRoot, ["show-ref", "--verify", `refs/heads/${taskBranch}`]);
+    const switched = run("git", ["switch", ...(exists ? [taskBranch] : ["-c", taskBranch])]);
+    if (switched.status !== 0) throw new Usage(`Could not switch to ${taskBranch}: ${switched.error?.message || switched.stderr.trim()}`);
+    branch = taskBranch;
+  }
   const start = snapshot();
   status = {};
-  setStatus({ slug, plan: planRel, owner: currentOwner(), state: "running", reason: "", phase: "", step: "begin", attempt: 0, startTree: start, phases: {}, inputs: gateInputs(), startedAt: new Date().toISOString() });
+  setStatus({ slug, plan: planRel, branch, owner: currentOwner(), state: "running", reason: "", phase: "", step: "begin", attempt: 0, startTree: start, phases: {}, inputs: gateInputs(), startedAt: new Date().toISOString() });
   log(`=== autopilot start (Codex-driven): ${planRel}`);
   if (lib.changedFiles(repoRoot, lib.headTree(repoRoot) || start, start).length) {
     log("note: the working tree already had uncommitted changes; they're part of the starting snapshot and won't be reviewed");
@@ -708,7 +776,7 @@ async function cmdBegin() {
 
 
 async function cmdPhase(id = phaseArg) {
-  if (status.slug !== slug || !["running", "paused", "stuck", "failed"].includes(status.state)) await cmdBegin();
+  if (status.slug !== slug || !["running", "paused", "stuck", "failed", "done"].includes(status.state)) await cmdBegin();
   requireActive();
   const phase = findPhase(id);
   const phaseBase = snapshot();
@@ -778,7 +846,7 @@ async function cmdClose() {
   setStatus({ state: "done", step: "done", phase: "" });
   const next = lib.workflowMode(repoRoot) === "codex"
     ? "Commit the last phase after approval, run the UI audit when ui: yes, then write the task summary."
-    : "Claude reviews the last backend phase and asks approval before committing it, then handles frontend and final QA.";
+    : "Claude reviews the backend phases, handles frontend and final QA, and requests commit approval after the final audit passes.";
   log(`=== done: ${planRel}. ${next}`);
   console.log(`\nTask ${slug} done. ${next}`);
 }

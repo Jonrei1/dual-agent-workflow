@@ -50,6 +50,15 @@ function gitOut(repoRoot, args, env) {
   return result.status === 0 ? result.stdout.trim() : "";
 }
 
+function currentBranch(repoRoot) {
+  return gitOut(repoRoot, ["symbolic-ref", "--quiet", "HEAD"]).replace(/^refs\/heads\//, "");
+}
+
+function isDefaultBranch(repoRoot, branch) {
+  const remote = gitOut(repoRoot, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
+  return remote ? remote === `refs/remotes/origin/${branch}` : ["main", "master"].includes(branch);
+}
+
 function treeExists(repoRoot, tree) {
   return Boolean(tree) && gitRun(repoRoot, ["cat-file", "-e", `${tree}^{tree}`]).status === 0;
 }
@@ -405,11 +414,11 @@ function resolveClaude() {
   return claudeCommand;
 }
 
-function claudeArgs(repoRoot, { prompt, model, effort, allowed, denied = [], mcpConfig, jsonSchema, maxTurns }) {
+function claudeArgs(repoRoot, { model, effort, allowed, denied = [], mcpConfig, jsonSchema, maxTurns }) {
   const claude = resolveClaude();
   const args = [
     ...claude.prefix,
-    "-p", prompt,
+    "-p",
     "--model", model,
     "--effort", effort,
     "--output-format", "json",
@@ -460,7 +469,8 @@ function runClaudeAsync(repoRoot, options) {
     };
     let child;
     try {
-      child = spawn(command, args, { cwd: repoRoot, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], ...(options.env ? { env: options.env } : {}) });
+      if (options.prompt.includes("\0")) throw new TypeError("Claude prompt must not contain NUL bytes.");
+      child = spawn(command, args, { cwd: repoRoot, windowsHide: true, stdio: ["pipe", "pipe", "pipe"], ...(options.env ? { env: options.env } : {}) });
     } catch (error) {
       done({ status: null, error });
       return;
@@ -475,6 +485,9 @@ function runClaudeAsync(repoRoot, options) {
     child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
     child.on("error", (error) => done({ status: null, error }));
     child.on("close", (status) => done({ status }));
+    // Windows limits command-line length, so send the full prompt over stdin.
+    child.stdin.on("error", () => {});
+    child.stdin.end(options.prompt);
   });
 }
 
@@ -949,6 +962,8 @@ module.exports = {
   runCodex,
   runCodexJson,
   gitOut,
+  currentBranch,
+  isDefaultBranch,
   treeExists,
   snapshot,
   headTree,

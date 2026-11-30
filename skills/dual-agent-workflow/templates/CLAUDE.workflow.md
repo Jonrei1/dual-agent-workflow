@@ -8,7 +8,7 @@ CLAUDE.local.md and .codex/workflow/CODEX.md are hidden through .git/info/exclud
 Plans, reports, summaries and rules are local: .codex/plans/, .codex/verify/, .codex/tasks/ and
 CLAUDE.local.md are hidden through .git/info/exclude.
 <!-- /only -->
-Never add them to git or .gitignore. Claude prepares each passing phase for a commit and always asks approval before git commit; never stash or push. Web docs and references: run `codex --search exec --sandbox read-only --ephemeral --skip-git-repo-check -o <scratchpad>/web-<topic>.md "<question; cite URLs>"` with run_in_background and the description "Codex web search: <query>", one new file per lookup, and read it only after codex exits 0; if codex is missing or fails, use WebSearch (after that Codex search fails, as "codex-failed: <the same query>"). WebFetch for a known URL is fine.
+Never add them to git or .gitignore. Always ask approval before git commit; never stash or push. Web docs and references: run `codex --search exec --sandbox read-only --ephemeral --skip-git-repo-check -o <scratchpad>/web-<topic>.md "<question; cite URLs>"` with run_in_background and the description "Codex web search: <query>", one new file per lookup, and read it only after codex exits 0; if codex is missing or fails, use WebSearch (after that Codex search fails, as "codex-failed: <the same query>"). WebFetch for a known URL is fine.
 <!-- only:dual -->
 One run per clone/worktree. Before editing or handing off, record HEAD and staged/unstaged changes in .codex/tasks/<slug>-base.md.
 
@@ -58,20 +58,18 @@ Reply in caveman mode when installed (/caveman); code, commits, plans, reports a
   (re-run `begin` after a deliberate edit). For a second task at once, use a git worktree.
 
 ### Review when Codex finishes
-- Done (0): read the last phase's alignment report and spot-check git diff and git status. Then
-  request approval and commit the last backend phase, build the frontend (ui: yes), then QA and request approval to commit that work separately.
-- Paused (0): review the passing phase, ask approval and commit, then handoff --phase for the next id and wait again. After the approved commit succeeds, continue automatically in the same turn: run the handoff and start wait without asking.
+- Done (0): read the last alignment report and spot-check git diff and git status. Build the frontend (ui: yes), then run final QA and audit.
+- Paused (0): review the verified phase and leave it uncommitted. Run handoff --phase for the next id and start wait in the same turn without asking.
 - Stuck (4) or failed (1): explain the reason and Codex's last message. Resolve environment
   or plan problems; automatically retry handoff --phase N --continue for in-scope fixes, respecting retry limits. For NOT STARTED, use --phase N without --continue.
 - Timed out (6): report whether Codex never started or is still running; offer to wait again.
-- Before each phase commit, spot-check its diff and confirm gates and project checks passed.
-- After all implementation and Playwright work, run one full /ponytail-review from the task baseline through the working tree, including committed phases. Fix Must findings and record the result in .codex/verify/<slug>/final-qa.md. End with `QA: PASS` or `QA: NEEDS REWORK`. Report Should and Nice findings.
+- After all implementation and Playwright work, run one full /ponytail-review from the task baseline through the working tree. Fix Must findings and record the result in .codex/verify/<slug>/final-qa.md. End with `QA: PASS` or `QA: NEEDS REWORK`. Report Should and Nice findings.
 - After QA passes, run `node .codex/autopilot.js audit .codex/plans/<slug>.md` with run_in_background: true. For plans with backend phases and risk: high or review: codex, Codex audits the backend diff. All findings in code-audit.md go back to Codex for up to two reworks. For UI-only and other plans, the audit records Claude's final QA. Require a current PASS before completion.
 - Write .codex/tasks/<YYYY-MM-DD>-<slug>.md from the template below (25 lines max), using the actual diff for deviations; report shipped work, verdicts, baseline failures and follow-ups.
   Record paused or unfinished work as such instead of claiming the task passed.
 - During Codex execution, new check failures and alignment findings go back to Codex within scope; after completion, send in-scope backend problems to Codex automatically with --phase N --continue. The helper updates the graph at close; after direct code edits run graphify update . once.
 
-### Phase checkpoints (Claude only)
+### Commits after audit (Claude only)
 <!-- /only -->
 <!-- only:claude -->
 ### Plan and build
@@ -94,7 +92,7 @@ Reply in caveman mode when installed (/caveman); code, commits, plans, reports a
 <!-- /only -->
 - Before every git commit (phase, frontend, QA fix or retry), show the files, diff summary and proposed message; ask with AskUserQuestion and wait for explicit approval. Prior approval never covers another commit.
 <!-- only:dual -->
-- Approving a commit also approves the next phase: once the commit succeeds, start the next phase in the same turn (Claude implements: edit it; Codex implements: run handoff --phase <next id>, then start wait). Don't end the turn, summarize or ask to continue in between; stop only for the next commit approval, a failure or the end of the plan. Never ask permission for the next handoff.
+- After the final audit passes for the current tree, propose one commit per phase on the task branch. Ask for approval for each and use git commit --only. Explain shared files before approval if phases overlap. The user merges the task branch.
 <!-- /only -->
 <!-- only:claude -->
 - Approving a commit also approves the next phase: once the commit succeeds, start the next phase in the same turn. Don't end the turn, summarize or ask to continue in between; stop only for the next commit approval, a failure or the end of the plan.
@@ -104,7 +102,7 @@ Reply in caveman mode when installed (/caveman); code, commits, plans, reports a
   Never reset or discard user work. Never include unrelated staged hunks, local workflow files or secrets.
 - Use Suggested commit or `<type>(<slug>): phase <N> - <title>`; skip empty commits. Record each SHA (or no changes).
 <!-- only:dual -->
-- Rejected or pending approval, or a failed commit, blocks the next handoff; never bypass hooks or treat silence as approval. Commit reviewed QA fixes separately. Final summaries list the base HEAD and all checkpoint SHAs for backtracking.
+- Never bypass hooks or treat silence as approval. Final summaries list the base HEAD and all commit SHAs for backtracking.
 <!-- /only -->
 <!-- only:claude -->
 - Rejected or pending approval, or a failed commit, blocks the next phase; never bypass hooks or treat silence as approval. Final summaries list the base HEAD and all checkpoint SHAs for backtracking.

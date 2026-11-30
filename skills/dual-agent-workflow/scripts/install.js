@@ -74,7 +74,7 @@ const pluginRoot = path.join(__dirname, "..", "..", "..");
 const pluginVersion = readJson(path.join(pluginRoot, "package.json"))?.version || readJson(path.join(pluginRoot, ".claude-plugin", "plugin.json"))?.version || "0.0.0";
 const MANIFEST = ".codex/workflow-manifest.json";
 // Scripts the workflow owns: always the plugin's version, and removed once a later version drops them.
-const OWNED = ["codex/hooks/claude-verify.js", "codex/hooks/workflow-lib.js", "codex/hooks/claude-plan-gate.js", "codex/hooks/claude-completion-gate.js", "codex/autopilot.js"];
+const OWNED = ["codex/hooks/claude-verify.js", "codex/hooks/workflow-lib.js", "codex/hooks/claude-plan-gate.js", "codex/hooks/claude-completion-gate.js", "codex/hooks/claude-commit-gate.js", "codex/autopilot.js"];
 const CODEX_RULES = ".codex/workflow/CODEX.md";
 // Claude's UI build command and anti-slop rule, owned like the scripts; not in a Codex-only project.
 const CLAUDE_OWNED = ["claude/commands/execute-ui-plan.md", "claude/rules/frontend-ai-slop.md"];
@@ -530,6 +530,16 @@ function mergeClaudeSettings(root, graphify, guards, mode) {
   }
   config.hooks = config.hooks || {};
   const added = [];
+  const commitCommand = "node -e \"require(require('path').join(process.env.CLAUDE_PROJECT_DIR||process.cwd(),'.codex','hooks','claude-commit-gate.js'))\"";
+  const beforePre = config.hooks.PreToolUse || [];
+  const commitEnabled = mode === "dual" && !isTracked(root, ".codex/hooks/claude-commit-gate.js");
+  const pre = commitEnabled ? [...beforePre] : beforePre.map((group) => ({ ...group, hooks: (group.hooks || []).filter((hook) => hook.command !== commitCommand) })).filter((group) => group.hooks.length);
+  if (commitEnabled && !pre.some((group) => group.matcher === "Bash|PowerShell" && hookCommands(group).includes(commitCommand))) {
+    pre.push({ matcher: "Bash|PowerShell", hooks: [{ type: "command", command: commitCommand, timeout: 30 }] });
+  }
+  if (JSON.stringify(pre) !== JSON.stringify(beforePre)) added.push("the commit gate update");
+  if (pre.length) config.hooks.PreToolUse = pre;
+  else delete config.hooks.PreToolUse;
   const completionCommand = "node -e \"require(require('path').join(process.env.CLAUDE_PROJECT_DIR||process.cwd(),'.codex','hooks','claude-completion-gate.js'))\"";
   for (const event of ["SessionStart", "Stop"]) {
     const groups = (config.hooks[event] || []).map((group) => ({ ...group, hooks: (group.hooks || []).filter((hook) => hook.command !== completionCommand) })).filter((group) => group.hooks.length);
@@ -590,6 +600,7 @@ function localPaths(root) {
     ".codex/hooks/workflow-lib.js",
     ".codex/hooks/claude-plan-gate.js",
     ".codex/hooks/claude-completion-gate.js",
+    ".codex/hooks/claude-commit-gate.js",
     ...(isTracked(root, ".codex/hooks.json") ? [] : [".codex/hooks.json"]),
     "CLAUDE.local.md",
     ".claude/settings.local.json",
