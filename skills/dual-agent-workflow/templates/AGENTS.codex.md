@@ -142,7 +142,7 @@ unlabeled controls. Fix what fails, re-check, run the project checks, and write
 <!-- /only -->
 
 ### Finding code
-With graphify-out/graph.json: `graphify query "<specific question>" --budget 800` first (`--dfs` for one call chain, `graphify path "A" "B"`, `graphify explain "X"`), then read only the cited src/loc lines. Truncated: narrow the question, don't exceed --budget 2000.
+With graphify-out/graph.json: `graphify query "<specific question>" --budget 800` first (`--dfs` for one call chain, `graphify path "A" "B"`, `graphify explain "X"`), then read only the cited src/loc lines (grep for them when output has no locations or too little to verify). Truncated: narrow the question, don't exceed --budget 2000.
 Grep directly for exact strings you will edit, config values, files changed since the last graphify update, or after two narrowed queries miss. No graph: grep; don't build one mid-task. Run graphify update once at close, never between edits.
 
 <!-- only:dual -->
