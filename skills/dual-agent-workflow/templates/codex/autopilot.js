@@ -484,7 +484,7 @@ function findPhase(id) {
 }
 
 // Codex-driven steps are separate processes that share .codex/autopilot/status.json.
-function requireActive() {
+function requireActive({ mark = true } = {}) {
   if (status.slug !== slug || !["running", "paused", "stuck", "failed", "done"].includes(status.state)) {
     throw new Usage(`no active run for ${planRel}; run \`node .codex/autopilot.js begin ${planRel}\` first`);
   }
@@ -492,7 +492,7 @@ function requireActive() {
   if (changed.length) {
     throw new Stop("failed", `${changed.join(" and ")} changed after the run began. Gates and checks must not be loosened mid-run. If the change was deliberate, run \`node .codex/autopilot.js begin ${planRel}\` again to restart from the new version.`);
   }
-  setStatus({ state: "running", reason: "" });
+  if (mark) setStatus({ state: "running", reason: "" });
 }
 
 // Hashes of what decides whether a gate passes: the plan and .codex/verify.json. They're
@@ -816,9 +816,21 @@ async function recordBaseline(plan, tree) {
   }
 }
 
+// A run whose changes are all committed, with no dispatch or audit in flight and no status
+// update in the last 2 minutes, has nothing left to lose; begin may take over from it.
+function leftBehind() {
+  if (fs.existsSync(path.join(runDir, "execution.lock"))) return false;
+  if (Date.now() - Date.parse(status.updated || 0) < 2 * 60 * 1000) return false;
+  const head = lib.gitOut(repoRoot, ["rev-parse", "--verify", "HEAD^{tree}"]);
+  return Boolean(head) && lib.changedFiles(repoRoot, head, snapshot(), lib.workflowPaths).length === 0;
+}
+
 async function cmdBegin() {
   const fresh = ["running", "paused"].includes(status.state) && Date.now() - Date.parse(status.updated || 0) < activeTimeoutMs;
-  if (fresh && status.slug !== slug) {
+  if (fresh && status.slug !== slug && leftBehind()) {
+    log(`begin: previous run ${status.plan} left no uncommitted work and nothing is running; closing it`);
+    setStatus({ state: "done", step: "done", phase: "", reason: `closed by begin ${planRel}: its work was already committed` });
+  } else if (fresh && status.slug !== slug) {
     throw new Usage(`another run (${status.plan}, started by ${status.owner || "unknown"}) is still active in ${path.relative(repoRoot, statusPath)}; finish or stop it first. To work on two tasks at once, use a separate git worktree for each (git worktree add ../<name>).`);
   }
   const plan = readPlan();
@@ -915,8 +927,10 @@ function cmdStop() {
 }
 
 async function cmdClose() {
-  requireActive();
+  // Check before marking the run active: a refused close must not leave it "running" and block begin.
+  requireActive({ mark: false });
   if (readPlan().phases.some((phase) => status.phases?.[phase.id]?.verdict !== "PASS")) throw new Usage("Cannot close: every phase must pass verification first.");
+  setStatus({ state: "running", reason: "" });
   const result = await close();
   if (result) return result;
   setStatus({ state: "done", step: "done", phase: "" });

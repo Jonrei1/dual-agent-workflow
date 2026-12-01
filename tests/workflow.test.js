@@ -1410,6 +1410,24 @@ test("begin records who started the run, and a second begin names the owner and 
   assert.match(second.stderr, /git worktree add/);
 });
 
+test("begin takes over a left-behind run whose work is committed, and a refused close keeps the run's state", () => {
+  const dir = gateRepo("");
+  write(dir, ".codex/plans/other.md", gatePlan.replace("task: fix-label", "task: other"));
+  assert.strictEqual(step(dir, ["begin"]).status, 0);
+  const statusFile = ".codex/autopilot/status.json";
+  const stale = { ...JSON.parse(read(dir, statusFile)), state: "paused", updated: new Date(Date.now() - 10 * 60 * 1000).toISOString() };
+  write(dir, statusFile, JSON.stringify(stale));
+  assert.match(step(dir, ["close"]).stderr, /every phase must pass/);
+  assert.strictEqual(JSON.parse(read(dir, statusFile)).state, "paused");
+  write(dir, "src/label.js", "exports.label = 'uncommitted';\n");
+  assert.match(autopilot(dir, ["begin", ".codex/plans/other.md"]).stderr, /another run/);
+  git(dir, "add", "-A", "--", ".", ":!.codex");
+  git(dir, "commit", "-qm", "finished work");
+  const taken = autopilot(dir, ["begin", ".codex/plans/other.md"]);
+  assert.strictEqual(taken.status, 0, taken.stdout + taken.stderr);
+  assert.strictEqual(JSON.parse(read(dir, statusFile)).slug, "other");
+});
+
 test("changing verify.json or the plan after begin stops the run instead of loosening the gates", () => {
   for (const [file, change] of [
     [".codex/verify.json", (text) => text.replace('"checks":[]', '"checks":[],"baseline":false')],
