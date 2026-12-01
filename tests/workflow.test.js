@@ -823,6 +823,8 @@ test("the Codex audit uses the open CLI, covers committed backend changes and ex
   git(dir, "commit", "-qm", "backend checkpoint");
   write(dir, "src/Page.jsx", "export default () => <p>right</p>;\n");
   write(dir, "src/components/page.ts", "export const label = 'right';\n");
+  assert.match(step(dir, ["audit"]).stderr, /Frontend files changed/);
+  write(dir, ".codex/verify/fix-label/final-ui-audit.md", "UI AUDIT: PASS\n");
   const codex = fakeCodex({ threads: [liveThread(liveId, dir)], audit: { verdict: "PASS", findings: [] } });
   const result = step(dir, ["audit"], { ...codex.env, CCW_WAIT_POLL_MS: "10" });
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
@@ -1618,4 +1620,24 @@ test("runCommandsAsync runs test commands one at a time", async () => {
   const cmd = (name) => `node -e "const fs=require('fs');fs.appendFileSync('${log}','start ${name};');setTimeout(()=>fs.appendFileSync('${log}','end ${name};'),300)" && echo test`;
   await lib.runCommandsAsync(dir, [cmd("a"), cmd("b")], { parallel: true });
   assert.deepStrictEqual(fs.readFileSync(log, "utf8"), "start a;end a;start b;end b;");
+});
+
+test("frontend edits require a fresh Playwright UI audit even when the plan says ui: no", () => {
+  const dir = gateRepo("");
+  const runtime = fakeCloseTools(fakeClaude());
+  const codex = fakeCodex({ execute: true });
+  const env = { ...runtime.env, PATH: `${codex.env.PATH.split(path.delimiter)[0]}${path.delimiter}${runtime.env.PATH}` };
+  completion(dir, { hook_event_name: "SessionStart" });
+  assert.strictEqual(step(dir, ["handoff", "--phase", "1"], env).status, 0);
+  write(dir, "src/Page.jsx", "export default () => <p>Label</p>;\n");
+  write(dir, ".codex/verify/fix-label/final-qa.md", "QA: PASS\n");
+  assert.match(step(dir, ["audit"], env).stderr, /Frontend files changed \(src\/Page\.jsx\)/);
+  write(dir, ".codex/verify/fix-label/final-ui-audit.md", "UI AUDIT: PASS\n");
+  const later = new Date(Date.now() + 60000);
+  fs.utimesSync(path.join(dir, "src/Page.jsx"), later, later);
+  assert.match(step(dir, ["audit"], env).stderr, /UI changed after the last UI audit/);
+  const newest = new Date(Date.now() + 120000);
+  fs.utimesSync(path.join(dir, ".codex/verify/fix-label/final-ui-audit.md"), newest, newest);
+  const result = step(dir, ["audit"], env);
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
 });

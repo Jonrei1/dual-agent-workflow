@@ -342,7 +342,8 @@ function planChecklist(repoRoot, slug, text) {
     const label = `Phase ${phase.id}`;
     const filled = (value) => value !== null && !isPlaceholder(value) && value.replace(/[.\s]/g, "") !== "";
     add(!isPlaceholder(phase.title), `${label}: title`);
-    if (!codexOnly) add(!frontendPattern.test(phase.scope || ""), `${label}: **Scope:** is backend only (frontend files are Claude's: list them under ## Frontend (Claude), not in a phase)`, (frontendPattern.exec(phase.scope || "") || [""])[0].trim());
+    if (codexOnly && meta.ui === "no") add(!frontendPattern.test(phase.scope || ""), `${label}: ui: no but **Scope:** touches frontend files; set ui: yes`, (frontendPattern.exec(phase.scope || "") || [""])[0].trim());
+    if (!codexOnly) add(!frontendPattern.test(phase.scope || ""),`${label}: **Scope:** is backend only (frontend files are Claude's: list them under ## Frontend (Claude), not in a phase)`, (frontendPattern.exec(phase.scope || "") || [""])[0].trim());
     add(filled(phase.scope), `${label}: **Scope:**`);
     add(filled(phase.steps), `${label}: **Steps:**`);
     add(phase.covers !== null && phase.covers.length > 0, `${label}: **Covers:** acceptance ids`);

@@ -130,8 +130,8 @@ test("docs state the call counts, the single-agent modes and every plugin", () =
   assert.match(read(docs[0]), /playwright-headed/);
 });
 
-test("versions and manifests agree on v4.4", () => {
-  for (const file of ["package.json", "package-lock.json", ".claude-plugin/plugin.json"]) assert.strictEqual(JSON.parse(read(path.join(repo, file))).version, "4.4.0");
+test("versions and manifests agree on v4.5", () => {
+  for (const file of ["package.json", "package-lock.json", ".claude-plugin/plugin.json"]) assert.strictEqual(JSON.parse(read(path.join(repo, file))).version, "4.5.0");
   const marketplace = JSON.parse(read(path.join(repo, ".claude-plugin", "marketplace.json")));
   assert.match(marketplace.plugins[0].description, /ponytail/);
   assert.match(marketplace.plugins[0].description, /--codex-only/);

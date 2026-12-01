@@ -132,6 +132,7 @@ Return APPROVE or CHANGES NEEDED in the requested schema; Claude assesses findin
   in the same turn without asking to continue. Stop again only at the next commit approval or a blocker.
 
 ### UI audit (ui: yes)
+Any phase that changes frontend files needs ui: yes and this audit.
 Build frontend phases as the finished design (taste-skill when installed:
 redesign-existing-projects for app screens, design-taste-frontend for new public pages). Then
 audit it once with Playwright against `## UI audit`: start the app with its Start command (stop

@@ -372,15 +372,24 @@ async function cmdAudit() {
   if (plan.phases.some((phase) => status.phases?.[phase.id]?.verdict !== "PASS")) throw new Usage("Every backend phase must pass verification before the final audit.");
   const auditor = lib.auditAuditor(plan.meta, plan.phases);
   const useCodex = auditor === "Codex";
-  if (plan.meta.ui === "yes" && !/^UI AUDIT:\s*PASS\s*$/m.test(readFile(taskFile("final-ui-audit.md")))) throw new Usage("Complete the Playwright UI audit and write UI AUDIT: PASS in final-ui-audit.md before the code audit.");
+  const current = snapshot();
+  // Any UI change needs the Playwright audit, whatever the plan's ui value says.
+  const uiFiles = lib.changedFiles(repoRoot, status.startTree, current).filter((file) => lib.frontendPattern.test(file));
+  if (plan.meta.ui === "yes" || uiFiles.length) {
+    const uiAudit = taskFile("final-ui-audit.md");
+    const changed = uiFiles.length ? `Frontend files changed (${uiFiles.slice(0, 5).join(", ")}${uiFiles.length > 5 ? ", ..." : ""}): ` : "";
+    if (!/^UI AUDIT:\s*PASS\s*$/m.test(readFile(uiAudit))) throw new Usage(`${changed}Complete the Playwright UI audit (CLAUDE.local.md UI audit; URL and start command from verify.json ui when the plan has no ## UI audit) and write UI AUDIT: PASS in final-ui-audit.md before the code audit.`);
+    const auditedAt = fs.statSync(uiAudit).mtimeMs;
+    const newer = uiFiles.filter((file) => { try { return fs.statSync(path.join(repoRoot, file)).mtimeMs > auditedAt; } catch { return false; } });
+    if (newer.length) throw new Usage(`UI changed after the last UI audit (${newer.slice(0, 5).join(", ")}); audit again and rewrite final-ui-audit.md.`);
+  }
   if (!useCodex && !/^QA: PASS[ \t]*\r?$/m.test(readFile(taskFile("final-qa.md")))) throw new Usage("Complete final QA and write QA: PASS in final-qa.md before the code audit.");
   if (flags.has("--retry")) {
     const auditStopped = status.step === "audit" || (["stuck", "failed"].includes(status.state)
       && (status.step === "audited" || /^Code audit still needs rework/.test(status.reason || "")));
     setStatus({ auditAttempts: 0, ...(auditStopped ? { state: "running", reason: "" } : {}) });
   }
-  const current = snapshot();
-  const head = lib.gitOut(repoRoot, ["rev-parse", "--verify", "HEAD"]);
+  const head =lib.gitOut(repoRoot, ["rev-parse", "--verify", "HEAD"]);
   const index = lib.gitOut(repoRoot, ["diff", "--cached", "--binary"]);
   const previous = readJson(taskFile("code-audit.json"));
   if (lib.auditMatches(previous, auditor, status.startTree, current, inputs)) {

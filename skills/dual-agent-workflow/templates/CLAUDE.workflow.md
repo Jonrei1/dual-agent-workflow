@@ -112,6 +112,8 @@ superpowers, when installed: brainstorming for unclear scope, systematic-debuggi
 Never its writing-plans, executing-plans, subagent-driven-development, using-git-worktrees or finishing-a-development-branch: the plan, autopilot and commit checkpoints own those.
 
 ### Frontend (ui: yes, and any UI task you implement)
+Any change to a frontend file needs the Playwright UI audit below, whatever the plan's ui value;
+autopilot audit refuses until final-ui-audit.md says PASS and is newer than the last UI edit.
 Build it yourself, once, as the finished design: components, styles, states, copy and
 <!-- only:dual -->
 accessibility, wired to the API from the last Hands off. Use taste-skill when installed:
