@@ -1611,3 +1611,11 @@ ${phase(2, "Contract", "A1", "**Hands off:** \`getCount()\` in src/p1.js returns
   assert.match(final.owner, /test@example\.com/);
   assert.strictEqual(fs.readFileSync(runtime.graphCalls, "utf8"), "update .\n");
 });
+
+test("runCommandsAsync runs test commands one at a time", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "serial-"));
+  const log = path.join(dir, "log.txt").split(path.sep).join("/");
+  const cmd = (name) => `node -e "const fs=require('fs');fs.appendFileSync('${log}','start ${name};');setTimeout(()=>fs.appendFileSync('${log}','end ${name};'),300)" && echo test`;
+  await lib.runCommandsAsync(dir, [cmd("a"), cmd("b")], { parallel: true });
+  assert.deepStrictEqual(fs.readFileSync(log, "utf8"), "start a;end a;start b;end b;");
+});

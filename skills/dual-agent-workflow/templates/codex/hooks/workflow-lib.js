@@ -600,7 +600,7 @@ function detectChecks(repoRoot) {
   ];
 }
 
-// Runs shell commands, concurrently by default. Builds run last, on their own, since they
+// Runs shell commands, concurrently by default. Builds and tests run last, one at a time, since they
 // often share output folders with other tools. Results come back in the input order.
 async function runCommandsAsync(repoRoot, commands, { timeout, env, parallel = verifyConfig(repoRoot).parallelChecks !== false } = {}) {
   const byCmd = new Map();
@@ -608,10 +608,11 @@ async function runCommandsAsync(repoRoot, commands, { timeout, env, parallel = v
   if (!parallel) {
     for (const cmd of commands) byCmd.set(cmd, await runOne(cmd));
   } else {
-    const builds = commands.filter((cmd) => /\bbuild\b/.test(cmd));
-    const others = commands.filter((cmd) => !builds.includes(cmd));
+    // Builds and test suites run last, one at a time: they often share output folders, DBs or ports.
+    const serial = commands.filter((cmd) => /\b(build|test|pytest)\b/.test(cmd));
+    const others = commands.filter((cmd) => !serial.includes(cmd));
     for (const result of await Promise.all(others.map(runOne))) byCmd.set(result.cmd, result);
-    for (const cmd of builds) byCmd.set(cmd, await runOne(cmd));
+    for (const cmd of serial) byCmd.set(cmd, await runOne(cmd));
   }
   return commands.map((cmd) => byCmd.get(cmd));
 }

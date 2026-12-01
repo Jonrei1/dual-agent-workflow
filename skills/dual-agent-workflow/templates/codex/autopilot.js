@@ -198,8 +198,12 @@ async function runGates(phase) {
       continue;
     }
     const output = tail(result.output, 3000);
-    const newPart = failure.known && failure.newLines.length ? `New since the task started:\n${failure.newLines.slice(0, 60).join("\n")}\n\nFull output:\n` : "";
-    return { ok: false, gate: result.cmd, output, newLines: failure.newLines, summary: `${newPart}${output}` };
+    // A killed run's partial output (e.g. pytest progress dots) is not a diagnosis.
+    if (result.status === "timed out") {
+      return { ok: false, gate: result.cmd, output, newLines: [], summary: `Status: timed out after ${Math.round(callTimeoutMs / 60000)} min (killed; output is partial, likely a hung test)\n\nPartial output:\n${output}` };
+    }
+    const newPart = failure.known && failure.newLines.length ?`New since the task started:\n${failure.newLines.slice(0, 60).join("\n")}\n\nFull output:\n` : "";
+    return { ok: false, gate: result.cmd, output, newLines: failure.newLines, summary: `Status: ${result.status}\n${newPart}${output}` };
   }
   return { ok: true, preexisting };
 }
