@@ -66,6 +66,7 @@ async function syncAgents($: EngineInterface) {
 // run's files written in the last 30 min"; a phase quiet for longer drops until autopilot writes again.
 const ACTIVE = ['dispatched', 'implement', 'rework', 'verify', 'close']
 const LIVE_MS = 30 * 60 * 1000
+const STEP = { dispatched: 'starting', implement: 'implementing', rework: 'reworking', verify: 'verifying', close: 'closing' }
 async function syncAutopilot($: EngineInterface) {
   let line: string | null = null
   try {
@@ -74,7 +75,7 @@ async function syncAutopilot($: EngineInterface) {
       const files = ['.codex/autopilot/status.json', `.codex/autopilot/${s.slug}.log`]
       const stamps = await Promise.all(files.map(p => $.fs.stat(p).then(x => x.mtimeMs, () => 0)))
       if ((await $.clock.now()) - Math.max(...stamps) < LIVE_MS) {
-        line = `autopilot ${s.slug} ${s.step}${s.phase ? ` p${s.phase}` : ''}`
+        line = [s.slug, s.phase && `phase ${s.phase}`, STEP[s.step as keyof typeof STEP]].filter(Boolean).join(' · ')
       }
     }
   } catch {
@@ -169,14 +170,14 @@ export const register: Register = on => {
       label: i.label,
       time: mins(now - i.startedAt),
     }))
-    if (s.autopilot) rows.unshift({ key: 'autopilot', tag: 'codex', label: s.autopilot, time: '' })
+    if (s.autopilot) rows.unshift({ key: 'autopilot', tag: 'codex', label: `autopilot ${s.autopilot}`, time: '' })
     const MAX = 4
     const { Box, Button, Text } = $.ui.resolve(e)
     return (
       <Box flexDirection="column">
         <Box>
-          <Text bold>⟳ {n} running in background </Text>
-          <Button key="hide" label="×" onPress={() => update($, bg, x => ({ ...x, hidden: true }))} />
+          <Text bold>⟳ {n} running in background  </Text>
+          <Button key="hide" label="hide" plain dimColor role="dismiss" onPress={() => update($, bg, x => ({ ...x, hidden: true }))} />
         </Box>
         {rows.slice(0, MAX).map(r => (
           <Box key={r.key}>

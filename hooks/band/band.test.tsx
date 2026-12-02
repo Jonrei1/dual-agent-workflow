@@ -77,7 +77,7 @@ test('an active autopilot run shows with no Claude task; an abandoned one does n
   status = JSON.stringify({ slug: 'demo', state: 'running', step: 'implement', phase: '1' })
   mtime = clock.now()
   await clock.advance(3000)
-  expect((await bandText($)).text).toMatch(/1 running.*codex.*autopilot demo implement p1/)
+  expect((await bandText($)).text).toMatch(/1 running.*codex.*autopilot demo · phase 1 · implementing/)
   await clock.advance(31 * 60 * 1000)
   expect((await bandText($)).text).toBe('')
   status = JSON.stringify({ slug: 'demo', state: 'running', step: 'verified', phase: '1' })
