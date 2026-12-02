@@ -15,8 +15,6 @@ type Task = { id: string; status: string; description: string; command?: string 
 
 // The engine lists in-flight background work when a turn stops: the moment the terminal looks idle.
 // Read there, not by wrapping shell calls, which would turn off moving them to the background.
-// shortcut: a shell task started in a turn the user interrupted shows from the next turn's end;
-// the engine exposes no live shell-task list to a mod.
 async function syncTasks($: EngineInterface, tasks: Task[] | undefined) {
   if (!tasks) return
   const now = await $.clock.now()
@@ -32,6 +30,19 @@ async function syncTasks($: EngineInterface, tasks: Task[] | undefined) {
     const isNew = items.some(i => !s.items.some(o => o.id === i.id))
     return { ...s, items: [...items, ...agents], hidden: isNew ? false : s.hidden }
   })
+}
+
+// A backgrounded Bash call returns at once with its task id: show it mid-turn, not only at turn end.
+async function startedTask($: EngineInterface, e: any) {
+  const id = e.tool_response?.backgroundTaskId
+  if (e.tool_name !== 'Bash' || typeof id !== 'string') return
+  const now = await $.clock.now()
+  const label = String(e.tool_input?.description || e.tool_input?.command || 'task').slice(0, 40)
+  await update($, bg, s =>
+    s.items.some(i => i.id === id)
+      ? s
+      : { ...s, items: [...s.items, { id, kind: 'task', label, startedAt: now }], hidden: false },
+  )
 }
 
 // Subagents are live in $.agent.list(), so they also show after an interrupted turn.
@@ -119,7 +130,9 @@ export const register: Register = on => {
 
   on('command.run', { command: 'bg-band' }, async $ => {
     const s = await update($, bg, s => ({ ...s, hidden: !s.hidden }))
-    return { text: s.hidden ? 'Background band hidden.' : 'Background band shown.' }
+    if (s.hidden) return { text: 'Background band hidden.' }
+    const idle = s.items.length === 0 && !s.autopilot
+    return { text: idle ? 'Background band shown — nothing running right now.' : 'Background band shown.' }
   })
 
   // WebFetch of a known URL stays. "codex-failed: <query>" passes once per recorded failure of that query.
@@ -133,6 +146,11 @@ export const register: Register = on => {
   }).catch(passOn)
 
   on('classic.Stop', async ($, e, next) => (await syncTasks($, e.background_tasks), next(e))).catch(passOn)
+  on('classic.PostToolUse', async ($, e, next) => {
+    const r = await next(e)
+    await startedTask($, e)
+    return r
+  }).catch(passOn)
   on('classic.SubagentStop', async ($, e, next) => (await syncTasks($, e.background_tasks), next(e))).catch(passOn)
 
   on('prompt.submit', async ($, e, next) => {
@@ -145,14 +163,29 @@ export const register: Register = on => {
     const n = s.items.length + (s.autopilot ? 1 : 0)
     if (s.hidden || n === 0) return next(e)
     const now = await $.clock.now()
-    const parts = s.items.map(i => `${i.label} ${mins(now - i.startedAt)}`)
-    if (s.autopilot) parts.unshift(s.autopilot)
-    const shown = parts.slice(0, 3).join(' · ') + (parts.length > 3 ? ` · +${parts.length - 3}` : '')
+    const rows = s.items.map(i => ({
+      key: i.id,
+      tag: i.kind === 'agent' ? 'agent' : 'shell',
+      label: i.label,
+      time: mins(now - i.startedAt),
+    }))
+    if (s.autopilot) rows.unshift({ key: 'autopilot', tag: 'codex', label: s.autopilot, time: '' })
+    const MAX = 4
     const { Box, Button, Text } = $.ui.resolve(e)
     return (
-      <Box>
-        <Text dimColor>⟳ {n} running · {shown} </Text>
-        <Button key="hide" label="×" onPress={() => update($, bg, x => ({ ...x, hidden: true }))} />
+      <Box flexDirection="column">
+        <Box>
+          <Text bold>⟳ {n} running in background </Text>
+          <Button key="hide" label="×" onPress={() => update($, bg, x => ({ ...x, hidden: true }))} />
+        </Box>
+        {rows.slice(0, MAX).map(r => (
+          <Box key={r.key}>
+            <Text dimColor>  {r.tag.padEnd(6)}</Text>
+            <Text>{r.label}</Text>
+            <Text dimColor>{r.time ? `  ${r.time}` : ''}</Text>
+          </Box>
+        ))}
+        {rows.length > MAX ? <Text dimColor>  +{rows.length - MAX} more</Text> : null}
       </Box>
     )
   })
