@@ -1,5 +1,7 @@
 "use strict";
 
+// Stop hook (dual mode): while an autopilot run owns the worktree, Claude can't end a turn
+// with unaudited code changes. With no run (none begun, or finished), ad-hoc edits pass.
 // Snapshots catch edits made through shells as well as Claude's editing tools.
 const fs = require("node:fs");
 const path = require("node:path");
@@ -9,33 +11,25 @@ const root = path.resolve(__dirname, "..", "..");
 function main() {
   const event = JSON.parse(fs.readFileSync(0, "utf8") || "{}");
   if (lib.workflowMode(root) !== "dual") return {};
-  if (!event.session_id) return {};
-  const id = require("node:crypto").createHash("sha256").update(event.session_id).digest("hex");
-  const dir = path.join(root, ".codex", "autopilot", "sessions");
-  const file = path.join(dir, `${id}.json`);
-  const session = lib.readJsonFile(file);
-  const current = lib.snapshot(root);
   if (event.hook_event_name === "SessionStart") {
-    fs.mkdirSync(dir, { recursive: true });
-    if (!session) fs.writeFileSync(file, JSON.stringify({ tree: current }));
-    return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "Dual-agent workflow active. Read CLAUDE.local.md Workflow. Automatically route backend, functions and scraping to Codex through autopilot handoff; prefer the open Codex CLI so the user sees output. Claude builds frontend. Run begin before app edits and require autopilot audit PASS before completion. Never ask the user to hand off or paste work into Codex." } };
+    return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "Dual-agent workflow active. Read CLAUDE.local.md Workflow. Planned app changes: route backend, functions and scraping to Codex through autopilot handoff (open Codex CLI first, headless fallback); Claude builds the frontend; audit PASS before completion. Small ad-hoc fixes need no plan. Never ask the user to hand off or paste work into Codex." } };
   }
-  const block = (reason) => event.stop_hook_active ? { systemMessage: `Workflow remains incomplete: ${reason}` } : { decision: "block", reason };
-  if (!session) return block("Workflow session baseline is missing. Restart Claude Code before claiming task completion.");
-  const codeChanges = (from, to) => lib.changedFiles(root, from, to).filter((name) => !/\.(?:json|ya?ml|toml|ini|lock)$/i.test(name));
-  if (!codeChanges(session.tree, current).length) return {};
   const state = lib.readJsonFile(path.join(root, ".codex", "autopilot", "status.json"));
-  if (["stuck", "failed"].includes(state?.state) && state.reason) return { systemMessage: `Task blocked, not complete: ${state.reason}` };
-  if (!state?.plan || !lib.planPattern.test(state.plan) || !lib.treeExists(root, state.startTree)) return block("Code changed without a recorded task. Save the approved plan and record its original baseline; do not claim completion without the required audit.");
-  if (codeChanges(session.tree, state.startTree).length) return block("Code changed before begin recorded the task baseline. Restore the correct original task baseline before auditing; those changes must be included.");
+  if (!state || !lib.runStates.includes(state.state) || !lib.planPattern.test(state.plan || "")) return {};
+  if (lib.stoppedStates.includes(state.state)) return state.reason ? { systemMessage: `Task blocked, not complete: ${state.reason}` } : {};
+  // Codex is still working; Claude's background wait reports when it ends.
+  if (state.state === "running" || !lib.treeExists(root, state.startTree)) return {};
+  const current = lib.snapshot(root);
+  const code = lib.changedFiles(root, state.startTree, current).filter((name) => !/\.(?:json|ya?ml|toml|ini|lock)$/i.test(name));
+  if (!code.length) return {};
+  const planText = fs.readFileSync(path.join(root, state.plan), "utf8");
+  const auditor = lib.auditAuditor(lib.frontmatter(planText), lib.parsePhases(planText));
   const audit = lib.readJsonFile(path.join(lib.taskVerifyDir(root, state.slug), "code-audit.json"));
-  if (audit?.verdict !== "PASS" || audit.base !== state.startTree || audit.tree !== current
-      || audit.planHash !== lib.fileHash(path.join(root, state.plan))
-      || audit.configHash !== lib.fileHash(path.join(root, ".codex", "verify.json"))) {
-    return block(`Complete final QA and run node .codex/autopilot.js audit ${state.plan} automatically. Route any Codex audit findings through Codex, then audit again. Never ask the user to hand off the work. If blocked, record stop --reason and report the blocker instead of claiming success.`);
-  }
-  fs.writeFileSync(file, JSON.stringify({ tree: current }));
-  return {};
+  if (lib.auditMatches(audit, auditor, state.startTree, current, lib.gateInputs(root, state.plan))) return {};
+  const reason = state.state === "paused"
+    ? `Phase passed; run node .codex/autopilot.js handoff ${state.plan} --phase ${state.nextPhase} and start wait in this turn.`
+    : `Complete final QA and run node .codex/autopilot.js audit ${state.plan}. Route Codex audit findings through Codex, then audit again. If blocked, record stop --reason and report the blocker instead of claiming success.`;
+  return event.stop_hook_active ? { systemMessage: `Workflow remains incomplete: ${reason}` } : { decision: "block", reason };
 }
 
 try { console.log(JSON.stringify(main())); }

@@ -24,10 +24,8 @@ verified results. A proposal, mockup or audit alone is not done.
 - Build only what the plan lists. A backend defect: in a Claude + Codex project it goes to Codex
   as rework, not into your diff; in a Claude-only project fix it yourself within the plan.
 - Any edit after a visual check invalidates it: re-screenshot and re-check.
-- Skills: ui-ux-pro-max for palette, type and UX guideline lookups; taste-skill
-  (redesign-existing-projects for app screens, design-taste-frontend for public pages) for
-  direction; superpowers:verification-before-completion before claiming PASS. The anti-slop rule
-  wins over any skill suggestion.
+- App screens follow the existing components. taste-skill (design-taste-frontend), when
+  installed, is only for public or marketing pages. The anti-slop rule wins over any skill.
 
 ## Steps
 1. **Read.** Find the frontend root, framework, package manager and real dev/build/test commands.
@@ -39,18 +37,18 @@ verified results. A proposal, mockup or audit alone is not done.
 3. **Remove slop.** Check the rendered result against `.claude/rules/frontend-ai-slop.md` and fix
    each hit in the screens you touched. Record any exception and its reason.
 4. **Run locally.** Run lint, type-check, tests and build. Start the app with its Start command on
-   localhost. Use the Playwright server the plan's `- Browser:` names (mcp__playwright-headed__*
-   or mcp__playwright__*; ask headed or headless when there is no plan). At 375x812, 768x1024
-   and 1440x900, check overflow, clipped or unreadable text, broken assets, console errors,
-   failed requests, focus, keyboard use and unlabeled controls. Fix and repeat steps 3-4.
+   localhost. Use mcp__playwright-headed__* when the browser is headed (the plan's `- Browser:`,
+   else verify.json `ui.headed`), otherwise mcp__playwright__*. At each of the plan's viewports
+   (375 and 1280 wide without a plan), check overflow, clipped or unreadable text, broken assets,
+   console errors, failed requests, focus, keyboard use and unlabeled controls. Fix and repeat steps 3-4.
    Stop the app after.
 5. **Evidence.** Save screenshots to `.codex/verify/<slug>/` (`frontend-latest` without a plan)
    and write `final-ui-audit.md` there: PASS/FAIL per `## UI audit` item and per slop item,
    exceptions, URLs, commands run, then `UI AUDIT: PASS | NEEDS REWORK | BLOCKED`.
 6. **Reconcile.** Check each plan item: implemented, rendered, slop-checked, verified. Then follow
    the project's workflow rules (CLAUDE.local.md): in a Claude + Codex project with a plan that ran
-   `begin`, QA then `node .codex/autopilot.js audit <plan>`; otherwise QA (/ponytail-review when
-   installed). Commit only with approval.
+   `begin`, run `node .codex/autopilot.js attest <plan> ui`, then QA and audit; otherwise QA
+   (/ponytail-review when installed). Commit only with approval.
 
 ## Report
 ```text

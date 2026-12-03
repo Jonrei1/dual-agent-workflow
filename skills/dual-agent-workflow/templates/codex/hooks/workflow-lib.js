@@ -35,6 +35,15 @@ const workflowPaths = [":!.codex", ":!.claude", ":!graphify-out", ":!CLAUDE.loca
 // Changes under these never trigger a verification run on their own.
 const triggerIgnored = [...workflowPaths, ":!*.md"];
 
+// Run states in .codex/autopilot/status.json. A run in any of them owns the worktree until
+// `autopilot.js finish` archives it; "stuck" and "failed" wait for a human decision.
+const runStates = ["running", "paused", "stuck", "failed", "done"];
+const stoppedStates = ["stuck", "failed"];
+
+// `codex queue` can exit 0 after queueing a message it could not resume.
+const queueFailed = (result) => Boolean(result.error) || result.status !== 0
+  || /^Error:|failed to resume|resume failed|could not resume/im.test(`${result.stdout || ""}\n${result.stderr || ""}`);
+
 function gitRun(repoRoot, args, env) {
   return spawnSync(git, args, {
     cwd: repoRoot,
@@ -189,6 +198,7 @@ function parsePhases(text) {
       }
     }
     const covers = labelBlock(body, "Covers");
+    const contract = labelBlock(body, "Contract");
     return {
       id: heading[1],
       title: heading[2].trim(),
@@ -199,6 +209,8 @@ function parsePhases(text) {
       covers: covers === null ? null : [...covers.matchAll(/\bA\d+\b/g)].map((m) => m[0]),
       doneWhen: labelBlock(body, "Done when"),
       handsOff: labelBlock(body, "Hands off"),
+      // Shared types, DTOs and frontend call sites a backend phase may change for type-only fixes.
+      contract: contract === null ? [] : [...contract.matchAll(/`([^`]+)`/g)].map((m) => m[1].trim()),
     };
   });
 }
@@ -222,7 +234,7 @@ function acceptanceIds(text) {
   return [...body.matchAll(/^\s*[-*]\s*\**(A\d+)\**\s*[:.)-]/gm)].map((m) => m[1]);
 }
 
-// The plan's `## UI audit` section: start command, URL, viewports and checks.
+// The plan's `## UI audit` section: start command, URL, browser and checks.
 function uiAuditSpec(text) {
   const body = section(text, "UI audit");
   if (body === null) return null;
@@ -234,31 +246,25 @@ function uiAuditSpec(text) {
   const checks = checksAt
     ? body.slice(checksAt.index + checksAt[0].length).split(/\r?\n/).map((line) => /^\s+[-*]\s*(.+)$/.exec(line)).filter(Boolean).map((m) => m[1].trim())
     : [];
-  const viewports = value("Viewports").split(/[,\s]+/).map(Number).filter((n) => n > 0);
-  return { body, start: value("Start"), url: value("URL"), browser: value("Browser").toLowerCase().split(/\s/)[0], viewports, checks };
+  return { body, start: value("Start"), url: value("URL"), browser: value("Browser").toLowerCase().split(/\s/)[0], checks };
 }
 
 // Effective UI settings: the plan's ## UI audit section wins over .codex/verify.json "ui".
-// Claude builds the frontend and runs the audit itself (the headless alternative is gone), so
-// these are the spec it follows. headed: the user watches the browser. Claude asks for every
-// ui: yes plan and records the answer as `- Browser: headless | headed`; verify.json
-// ui.headed is the fallback.
+// The browser is the plan's optional `- Browser:`, else verify.json ui.headed, else headless.
 function uiSettings(repoRoot, text) {
   const config = verifyConfig(repoRoot).ui || {};
   const spec = (text && uiAuditSpec(text)) || {};
   return {
     startCommand: (!isPlaceholder(spec.start) && spec.start) || config.startCommand || "",
     url: (!isPlaceholder(spec.url) && spec.url) || config.url || "",
-    viewports: (spec.viewports && spec.viewports.length ? spec.viewports : config.viewports) || [375, 1280],
-    browser: ["headless", "headed"].includes(spec.browser) ? spec.browser : typeof config.headed === "boolean" ? (config.headed ? "headed" : "headless") : "",
-    headed: spec.browser === "headed" || (!["headless", "headed"].includes(spec.browser) && config.headed === true),
-    checks: spec.checks || [],
+    browser: ["headless", "headed"].includes(spec.browser) ? spec.browser : config.headed === true ? "headed" : "headless",
   };
 }
 
 // Frontend work is Claude's, never a Codex phase: pages, components, styles, templates and the
-// copy and accessibility in them. The plan lists it under `## Frontend (Claude)`.
-const frontendPattern = /\.(?:tsx|jsx|vue|svelte|astro|css|scss|sass|less|html|hbs|ejs|pug)\b|(?:^|[\s`,(/])(?:components?|pages?|views?|screens?|styles?|frontend|ui)\//i;
+// copy and accessibility in them. The plan lists it under `## Frontend (Claude)`. Next.js API
+// routes (pages/api/) are backend.
+const frontendPattern = /\.(?:tsx|jsx|vue|svelte|astro|css|scss|sass|less|html|hbs|ejs|pug)\b|(?:^|[\s`,(/])(?:(?:components?|views?|screens?|styles?|frontend|ui)\/|pages?\/(?!api\/))/i;
 
 function frontendSpec(text) {
   const body = section(text, "Frontend \\(Claude\\)");
@@ -343,7 +349,7 @@ function planChecklist(repoRoot, slug, text) {
     const filled = (value) => value !== null && !isPlaceholder(value) && value.replace(/[.\s]/g, "") !== "";
     add(!isPlaceholder(phase.title), `${label}: title`);
     if (codexOnly && meta.ui === "no") add(!frontendPattern.test(phase.scope || ""), `${label}: ui: no but **Scope:** touches frontend files; set ui: yes`, (frontendPattern.exec(phase.scope || "") || [""])[0].trim());
-    if (!codexOnly) add(!frontendPattern.test(phase.scope || ""),`${label}: **Scope:** is backend only (frontend files are Claude's: list them under ## Frontend (Claude), not in a phase)`, (frontendPattern.exec(phase.scope || "") || [""])[0].trim());
+    if (!codexOnly) add(!frontendPattern.test(phase.scope || ""), `${label}: **Scope:** is backend only (frontend files are Claude's: list them under ## Frontend (Claude); type-only call-site fixes go under **Contract:**)`, (frontendPattern.exec(phase.scope || "") || [""])[0].trim());
     add(filled(phase.scope), `${label}: **Scope:**`);
     add(filled(phase.steps), `${label}: **Steps:**`);
     add(phase.covers !== null && phase.covers.length > 0, `${label}: **Covers:** acceptance ids`);
@@ -367,7 +373,6 @@ function planChecklist(repoRoot, slug, text) {
     add(Boolean(ui.url), "UI audit URL (plan `- URL:` or verify.json ui.url)");
     add(Boolean(ui.startCommand), "UI audit start command (plan `- Start:` or verify.json ui.startCommand)");
     add(Boolean(spec && spec.checks.length), "UI audit has `- Checks:` items");
-    add(Boolean(ui.browser), "UI audit browser is headless or headed (plan `- Browser:` or verify.json ui.headed); ask the user");
     if (codexOnly) return items;
     const front = frontendSpec(text);
     add(front !== null && front.body.replace(/\*\*Covers:\*\*[^\n]*/, "").replace(/<[^>]*>/g, "").trim() !== "", "ui: yes has a `## Frontend (Claude)` section listing the pages and components Claude builds");
@@ -389,8 +394,7 @@ function planProblems(repoRoot, slug, text) {
 //
 // Every headless call goes through runClaudeAsync, so all of them get the same trimmed
 // setup. Listing only the built-in tools a call needs (--tools) cuts its fixed input from
-// about 37k to 14k tokens, and --strict-mcp-config keeps MCP tool schemas out unless the
-// call passes its own --mcp-config (the UI audit's Playwright server).
+// about 37k to 14k tokens, and --strict-mcp-config keeps MCP tool schemas out.
 //
 // Optional .codex/verify.json block:
 //   "headless": { "settingSources": "project,local" }
@@ -402,7 +406,7 @@ function headlessConfig(repoRoot) {
 }
 
 // `allowed` holds permission patterns such as `Bash(npm test:*)`; the built-in tool a call
-// needs is the name before the parenthesis. MCP tools come from --mcp-config instead.
+// needs is the name before the parenthesis.
 function builtinTools(allowed) {
   return [...new Set(allowed.filter((pattern) => !pattern.startsWith("mcp__")).map((pattern) => pattern.replace(/\(.*$/, "")))];
 }
@@ -428,7 +432,7 @@ function resolveClaude() {
   return claudeCommand;
 }
 
-function claudeArgs(repoRoot, { model, effort, allowed, denied = [], mcpConfig, jsonSchema, maxTurns }) {
+function claudeArgs(repoRoot, { model, effort, allowed, denied = [], jsonSchema, maxTurns }) {
   const claude = resolveClaude();
   const args = [
     ...claude.prefix,
@@ -442,7 +446,6 @@ function claudeArgs(repoRoot, { model, effort, allowed, denied = [], mcpConfig, 
   ];
   if (jsonSchema) args.push("--json-schema", JSON.stringify(jsonSchema));
   if (maxTurns) args.push("--max-turns", String(maxTurns));
-  if (mcpConfig) args.push("--mcp-config", mcpConfig);
   const { settingSources } = headlessConfig(repoRoot);
   if (settingSources) args.push("--setting-sources", String(settingSources));
   // The variadic flags go last so they can't swallow another option.
@@ -872,33 +875,31 @@ function pickCodexSession(threads, repoRoot) {
       cwd: thread.cwd,
       source: thread.source || "",
       status: (thread.status && thread.status.type) || "",
-      name: thread.name || "",
       at: thread.recencyAt || thread.updatedAt || thread.createdAt || 0,
     }))
     .sort((a, b) => Number(b.source === "cli") - Number(a.source === "cli") || b.at - a.at);
-  return { session: matches[0] || null, others: matches.slice(1) };
+  return { session: matches[0] || null };
 }
 
 // One session's state: { status: "idle" | "active" | "notLoaded" | "systemError" | "missing",
 // flags, lastMessage } or { error } when the daemon can't be reached. lastMessage is the
 // text of Codex's latest reply (empty when the session has no saved turns yet).
 async function codexThreadState(threadId, options = {}) {
-  const loaded = await codexAppServer([{ method: "thread/loaded/list" }], options);
-  if (loaded.error) return { error: loaded.error };
-  const ids = (loaded.results[0] && loaded.results[0].data) || [];
-  if (!ids.includes(threadId)) return { status: "notLoaded", flags: [], lastMessage: "" };
   const reply = await codexAppServer(
     [
+      { method: "thread/loaded/list" },
       { method: "thread/read", params: { threadId, includeTurns: false } },
       { method: "thread/read", params: { threadId, includeTurns: true } },
     ],
     options,
   );
   if (reply.error) return { error: reply.error };
-  const thread = reply.results[0] && reply.results[0].thread;
+  const ids = (reply.results[0] && reply.results[0].data) || [];
+  if (!ids.includes(threadId)) return { status: "notLoaded", flags: [], lastMessage: "" };
+  const thread = reply.results[1] && reply.results[1].thread;
   if (!thread) return { status: "missing", flags: [], lastMessage: "" };
   const status = (thread.status && thread.status.type) || "idle";
-  const turns = (reply.results[1] && reply.results[1].thread && reply.results[1].thread.turns) || [];
+  const turns = (reply.results[2] && reply.results[2].thread && reply.results[2].thread.turns) || [];
   let lastMessage = "";
   for (const turn of turns) {
     for (const item of turn.items || []) if (item && item.type === "agentMessage" && item.text) lastMessage = item.text;
@@ -906,10 +907,10 @@ async function codexThreadState(threadId, options = {}) {
   return { status, flags: (thread.status && thread.status.activeFlags) || [], lastMessage };
 }
 
-// The open Codex session for repoRoot: { session, others } or { session: null, error }.
+// The open Codex session for repoRoot: { session } or { session: null, error }.
 async function findCodexSession(repoRoot, options = {}) {
   const live = await liveCodexThreads(options);
-  if (live.error) return { session: null, others: [], error: live.error };
+  if (live.error) return { session: null, error: live.error };
   return pickCodexSession(live.threads, repoRoot);
 }
 
@@ -966,6 +967,9 @@ module.exports = {
   codexRulesRel,
   planPattern,
   frontendPattern,
+  runStates,
+  stoppedStates,
+  queueFailed,
   runClaudeAsync,
   runShellAsync,
   killTree,

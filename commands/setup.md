@@ -31,14 +31,12 @@ Set up the Claude + Codex workflow in the current project.
      and `.codex/workflow/CODEX.md` are hidden through `.git/info/exclude`, and each developer
      sets up their own clone.
    - Explain that a step reported as "tracked by git, left unchanged" is expected.
-   - If it points out old workflow sections in tracked `CLAUDE.md`, `AGENTS.md` or
-     `.gitignore`, suggest removing them in a normal team commit.
    - Mention any stale files it removed. Later plugin updates sync the project (and its git
      worktrees) automatically through the plugin's SessionStart hook.
 4. Read the detected checks it printed. If they're wrong or empty, propose a
    `.codex/verify.json`. Also propose:
    - `alignment.riskPaths` for the project's schema, migration and auth paths;
-   - for apps with a UI, a `ui` block (`startCommand`, `url`, `viewports`) so
+   - for apps with a UI, a `ui` block (`startCommand`, `url`, `headed`) so
      Claude can audit the frontend it builds with Playwright.
 
    See the dual-agent-workflow skill, "Checks".
@@ -50,12 +48,13 @@ Set up the Claude + Codex workflow in the current project.
 6. Explain the machine-level pieces, installed only with approval:
    - Playwright setup installs a global MCP server and matching Chromium, and registers it for
      Claude twice: `playwright` (headless) and `playwright-headed` (a visible window). Claude
-     builds every frontend itself and audits it with one of them; it asks which for every UI plan. Backend, function and scraping work is routed to Codex automatically. Existing registrations are kept. Restart Claude
-     and check `/mcp`.
-   - ponytail (senior dev and QA), taste-skill (UI/UX) and caveman (terse replies) are
-     installed as user-scope plugins for each agent in use, plus superpowers and ui-ux-pro-max
-     for Claude, and graphify's skill per agent. Claude also gets /execute-ui-plan and the
-     `.claude/rules/frontend-ai-slop.md` rule (local only).
+     builds every frontend itself and audits it headless unless `ui.headed` in
+     `.codex/verify.json` says otherwise. Existing registrations are kept. Restart Claude and
+     check `/mcp`.
+   - ponytail (senior dev and QA), taste-skill (public and marketing pages) and caveman (terse
+     replies) are installed as user-scope plugins for each agent in use, and graphify's skill
+     per agent. Claude also gets /execute-ui-plan and the `.claude/rules/frontend-ai-slop.md`
+     rule (local only).
      `--skip-skills` and `--skip-graphify` opt out.
    - In `--codex-only`, Playwright is registered for Codex instead, and Codex must trust the
      SessionStart hook that loads its rules (`/hooks`).

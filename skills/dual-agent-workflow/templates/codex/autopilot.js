@@ -10,22 +10,25 @@
 //
 //   node .codex/autopilot.js check   .codex/plans/<slug>.md      planning checklist (exit 1 if not runnable)
 //   node .codex/autopilot.js handoff .codex/plans/<slug>.md      use the open Codex CLI, or headless fallback [--phase N] [--continue]
-//                                                                 [--thread <id>] [--print]
+//                                                                 [--thread <id>]
 //   node .codex/autopilot.js wait    .codex/plans/<slug>.md      block until the run is done, stuck or failed
 //   node .codex/autopilot.js begin   .codex/plans/<slug>.md      start snapshot, status "running"
 //   node .codex/autopilot.js review  .codex/plans/<slug>.md      read-only Codex plan review before handoff
+//   node .codex/autopilot.js attest  .codex/plans/<slug>.md qa|ui  bind a PASS in final-qa.md / final-ui-audit.md to the current tree
 //   node .codex/autopilot.js audit   .codex/plans/<slug>.md      final audit [--retry]
 //   node .codex/autopilot.js phase   .codex/plans/<slug>.md <N>  snapshot the phase's starting tree
 //   node .codex/autopilot.js verify  .codex/plans/<slug>.md <N>  gate, then claude-verify.js --run
 //   node .codex/autopilot.js stop    .codex/plans/<slug>.md      Codex can't go on: --reason "<why>" (state stuck)
 //   node .codex/autopilot.js close   .codex/plans/<slug>.md      graphify update, then done
+//   node .codex/autopilot.js finish  .codex/plans/<slug>.md      archive the run after its commits; the gates switch off
 //
 // Exit codes: 0 ok / PASS, 1 failed, 2 gate failed (fix and verify again),
 // 3 NEEDS REWORK (read .codex/verify/<slug>/alignment.md, fix, verify again), 4 stuck (stop),
-// 5 explicit --print output, 6 wait timed out.
+// 6 wait timed out.
 //
 // `begin` records a baseline: every gate and check run on the untouched starting tree. A gate
-// or check that later fails only with errors from that baseline doesn't block the run.
+// or check that later fails only with errors from that baseline doesn't block the run. Running
+// `begin` again for the same task keeps that baseline and accepts the current plan and verify.json.
 // `wait` watches the Codex session the plan went to: if Codex's turn ends (or the session
 // closes) while the run is still going, it marks the run stuck instead of waiting forever.
 //
@@ -37,7 +40,6 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
-const { Worker } = require("node:worker_threads");
 const lib = require("./hooks/workflow-lib");
 
 const valueFlags = new Set(["--thread", "--phase", "--since", "--timeout", "--wait", "--reason"]);
@@ -57,8 +59,8 @@ for (let i = 0; i < args.length; i++) {
   else if (valueFlags.has(name) && args[i + 1] !== undefined) flagValues[name] = args[++i];
 }
 const flagValue = (name) => flagValues[name] || "";
-const commands = ["check", "review", "audit", "handoff", "wait", "begin", "phase", "verify", "stop", "close"];
-const command = commands.includes(positional[0]) ? positional.shift() : flags.has("--dry-run") ? "check" : "";
+const commands = ["check", "review", "attest", "audit", "handoff", "wait", "begin", "phase", "verify", "stop", "close", "finish"];
+const command = commands.includes(positional[0]) ? positional.shift() : "";
 const [planArg, phaseArg] = positional;
 const repoRoot = path.resolve(__dirname, "..");
 const runDir = path.join(repoRoot, ".codex", "autopilot");
@@ -69,8 +71,7 @@ const callTimeoutMs = 30 * 60 * 1000;
 const activeTimeoutMs = 6 * 60 * 60 * 1000;
 const maxReworks = 2;
 const maxGateFailures = 3;
-const exitCodes = { failed: 1, gate: 2, rework: 3, stuck: 4, manual: 5, timeout: 6 };
-const childEnv = process.env;
+const exitCodes = { failed: 1, gate: 2, rework: 3, stuck: 4, timeout: 6 };
 
 // A deliberate stop: state is "stuck" (needs a human decision) or "failed" (broken step).
 class Stop extends Error {
@@ -96,13 +97,7 @@ function readFile(file) {
   }
 }
 
-function readJson(file) {
-  try {
-    return JSON.parse(readFile(file));
-  } catch {
-    return null;
-  }
-}
+const readJson = lib.readJsonFile;
 
 function tail(text, max) {
   return text.length > max ? `...${text.slice(-max)}` : text;
@@ -126,13 +121,12 @@ function run(command, commandArgs, options = {}) {
     windowsHide: true,
     maxBuffer: 256 * 1024 * 1024,
     timeout: callTimeoutMs,
-    env: childEnv,
     ...options,
   });
 }
 
 function runCodex(commandArgs, options = {}) {
-  return lib.runCodex(repoRoot, commandArgs, { timeout: callTimeoutMs, env: childEnv, ...options });
+  return lib.runCodex(repoRoot, commandArgs, { timeout: callTimeoutMs, ...options });
 }
 
 function snapshot() {
@@ -185,7 +179,7 @@ async function runGates(phase) {
   const preexisting = [];
   const commands = [...new Set([...phase.gates, ...lib.detectChecks(repoRoot)].map(normalizeCommand))];
   for (const cmd of commands) log(`gate/check: ${cmd}`);
-  const results = await lib.runCommandsAsync(repoRoot, commands, { timeout: callTimeoutMs, env: childEnv });
+  const results = await lib.runCommandsAsync(repoRoot, commands, { timeout: callTimeoutMs });
   const reportDir = lib.taskVerifyDir(repoRoot, slug);
   fs.mkdirSync(reportDir, { recursive: true });
   fs.writeFileSync(path.join(reportDir, `phase-${phase.id}.checks.log`), results.map((r) => `$ ${r.cmd} (${r.status})\n${r.output}`).join("\n\n"));
@@ -266,7 +260,7 @@ Never commit, stage, stash or push.
 Plan: ${planRel}
 ${plan.text}`;
   log("codex: read-only plan review");
-  const result = lib.runCodexJson(repoRoot, { prompt, schema: reviewSchema, dir: runDir, name: `${slug}.review`, timeout: callTimeoutMs, env: childEnv });
+  const result = lib.runCodexJson(repoRoot, { prompt, schema: reviewSchema, dir: runDir, name: `${slug}.review`, timeout: callTimeoutMs });
   const output = saveOutput("codex.review", { stdout: result.text });
   if (result.error || result.status !== 0) throw new Usage(`plan review failed: ${result.error?.message || `exit ${result.status}`}; see ${output}`);
   const reviewed = result.structured;
@@ -290,20 +284,6 @@ const auditSchema = {
   }, required: ["verdict", "findings"], additionalProperties: false,
 };
 
-// Keep the existing synchronous CLI helpers off the heartbeat's event loop.
-function runAuditCli(method, ...args) {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(`
-      const { parentPort, workerData } = require("node:worker_threads");
-      const lib = require(workerData.libPath);
-      parentPort.postMessage(lib[workerData.method](...workerData.args));
-    `, { eval: true, workerData: { libPath: require.resolve("./hooks/workflow-lib"), method, args } });
-    worker.once("message", resolve);
-    worker.once("error", reject);
-    worker.once("exit", (code) => reject(new Error(`Audit CLI worker exited without a result (${code}).`)));
-  });
-}
-
 async function runVisibleCodeAudit(prompt) {
   const pinned = flagValue("--thread") || lib.verifyConfig(repoRoot).handoff?.thread;
   const found = pinned ? { session: { id: pinned } } : await lib.findCodexSession(repoRoot);
@@ -316,10 +296,10 @@ async function runVisibleCodeAudit(prompt) {
   const request = taskFile("code-audit-request.md");
   fs.writeFileSync(request, `${prompt}\nReturn your final answer as AUDIT ${token} followed by one JSON object matching this schema, without Markdown fences:\n${JSON.stringify(auditSchema)}\nDo not run autopilot audit recursively. Do not write any file, including reports.\n`);
   const message = `Perform the read-only code audit described in ${taskFileRel("code-audit-request.md")}. Return the requested AUDIT token and JSON in this terminal. Do not edit any file.`;
-  const queued = await runAuditCli("runCodex", repoRoot, ["queue", "--thread", found.session.id, "--message", message, "--resume"], { timeout: 60 * 1000, env: childEnv });
+  const queued = runCodex(["queue", "--thread", found.session.id, "--message", message, "--resume"], { timeout: 60 * 1000 });
   saveOutput("audit-queue", queued);
   if (queued.error) throw new Error(`Could not queue the visible audit: ${queued.error.message}.`);
-  if (queued.status !== 0 || /^Error:|failed to resume|resume failed|could not resume/im.test(`${queued.stdout || ""}\n${queued.stderr || ""}`)) {
+  if (lib.queueFailed(queued)) {
     log("Could not queue and resume the audit in the open Codex session. Running headlessly.");
     return null;
   }
@@ -342,8 +322,8 @@ async function runVisibleCodeAudit(prompt) {
 }
 
 async function runCodeAudit(prompt) {
-  const headless = () => runAuditCli("runCodexJson", repoRoot, {
-    prompt, schema: auditSchema, dir: lib.taskVerifyDir(repoRoot, slug), name: "code-audit", timeout: callTimeoutMs, env: childEnv,
+  const headless = async () => lib.runCodexJson(repoRoot, {
+    prompt, schema: auditSchema, dir: lib.taskVerifyDir(repoRoot, slug), name: "code-audit", timeout: callTimeoutMs,
   });
   let attempt = () => runVisibleCodeAudit(prompt);
   for (let remaining = 1; remaining >= 0; remaining--) {
@@ -376,14 +356,18 @@ async function cmdAudit() {
   // Any UI change needs the Playwright audit, whatever the plan's ui value says.
   const uiFiles = lib.changedFiles(repoRoot, status.startTree, current).filter((file) => lib.frontendPattern.test(file));
   if (plan.meta.ui === "yes" || uiFiles.length) {
-    const uiAudit = taskFile("final-ui-audit.md");
     const changed = uiFiles.length ? `Frontend files changed (${uiFiles.slice(0, 5).join(", ")}${uiFiles.length > 5 ? ", ..." : ""}): ` : "";
-    if (!/^UI AUDIT:\s*PASS\s*$/m.test(readFile(uiAudit))) throw new Usage(`${changed}Complete the Playwright UI audit (CLAUDE.local.md UI audit; URL and start command from verify.json ui when the plan has no ## UI audit) and write UI AUDIT: PASS in final-ui-audit.md before the code audit.`);
-    const auditedAt = fs.statSync(uiAudit).mtimeMs;
-    const newer = uiFiles.filter((file) => { try { return fs.statSync(path.join(repoRoot, file)).mtimeMs > auditedAt; } catch { return false; } });
-    if (newer.length) throw new Usage(`UI changed after the last UI audit (${newer.slice(0, 5).join(", ")}); audit again and rewrite final-ui-audit.md.`);
+    if (!evidence.ui.pass.test(readFile(taskFile(evidence.ui.file)))) throw new Usage(`${changed}Complete the Playwright UI audit (CLAUDE.local.md Frontend; URL and start command from verify.json ui when the plan has no ## UI audit), write UI AUDIT: PASS in final-ui-audit.md, then run attest ${planRel} ui.`);
+    const attested = status.attest?.ui;
+    if (!lib.treeExists(repoRoot, attested)) throw new Usage(`${changed}Run node .codex/autopilot.js attest ${planRel} ui after the UI audit passes.`);
+    // Deleted files count too: the diff between trees lists them.
+    const since = lib.changedFiles(repoRoot, attested, current, lib.workflowPaths).filter((file) => lib.frontendPattern.test(file));
+    if (since.length) throw new Usage(`UI changed after the UI audit (${since.slice(0, 5).join(", ")}); audit it again, then run attest ${planRel} ui.`);
   }
-  if (!useCodex && !/^QA: PASS[ \t]*\r?$/m.test(readFile(taskFile("final-qa.md")))) throw new Usage("Complete final QA and write QA: PASS in final-qa.md before the code audit.");
+  if (!useCodex) {
+    if (!evidence.qa.pass.test(readFile(taskFile(evidence.qa.file)))) throw new Usage(`Complete final QA, write QA: PASS in final-qa.md, then run attest ${planRel} qa.`);
+    if (status.attest?.qa !== current) throw new Usage(`final-qa.md doesn't cover the current tree. Finish QA on the current code, then run attest ${planRel} qa.`);
+  }
   if (flags.has("--retry")) {
     const auditStopped = status.step === "audit" || (["stuck", "failed"].includes(status.state)
       && (status.step === "audited" || /^Code audit still needs rework/.test(status.reason || "")));
@@ -398,20 +382,32 @@ async function cmdAudit() {
   }
   if (useCodex && (status.auditAttempts || 0) >= maxReworks + 1) throw new Stop("stuck", "Code audit still needs rework after two retries; see code-audit.md.");
 
-  const auditStartedAt = new Date().toISOString();
-  setStatus({ step: "audit", auditVerdict: null, auditStartedAt, heartbeat: auditStartedAt });
+  setStatus({ step: "audit", auditVerdict: null, auditStartedAt: new Date().toISOString() });
   log("Final code audit started.");
-  const heartbeat = setInterval(() => setStatus({ heartbeat: new Date().toISOString() }), waitTiming.pollMs);
-  const progress = setInterval(() => log("Final code audit still running."), 60 * 1000);
   try {
     return await finishAudit(plan, useCodex, auditor, { current, head, index, inputs });
   } catch (error) {
-    setStatus({ step: "audited", auditVerdict: "FAILED", heartbeat: new Date().toISOString() });
+    setStatus({ step: "audited", auditVerdict: "FAILED" });
     throw error;
-  } finally {
-    clearInterval(heartbeat);
-    clearInterval(progress);
   }
+}
+
+// Claude's final QA and UI audit: the report and the PASS line `attest` requires.
+const evidence = {
+  qa: { file: "final-qa.md", pass: /^QA: PASS[ \t]*\r?$/m },
+  ui: { file: "final-ui-audit.md", pass: /^UI AUDIT:\s*PASS\s*$/m },
+};
+
+// Binds a PASS report to the tree it reviewed, so later edits make it stale.
+function cmdAttest() {
+  const kind = evidence[phaseArg];
+  if (!kind) throw new Usage(`attest takes qa or ui, not ${phaseArg}`);
+  if (status.slug !== slug || !lib.treeExists(repoRoot, status.startTree)) throw new Usage(`no active run for ${planRel}; run begin first`);
+  if (!kind.pass.test(readFile(taskFile(kind.file)))) throw new Usage(`${taskFileRel(kind.file)} has no ${phaseArg === "qa" ? "QA: PASS" : "UI AUDIT: PASS"} line; nothing to attest.`);
+  const tree = snapshot();
+  setStatus({ attest: { ...(status.attest || {}), [phaseArg]: tree } });
+  log(`attest: ${kind.file} PASS covers tree ${tree.slice(0, 7)}`);
+  console.log(`${kind.file} attested for the current tree. Any later edit${phaseArg === "ui" ? " to a frontend file" : ""} needs a new pass and attest.`);
 }
 
 async function finishAudit(plan, useCodex, auditor, { current, head, index, inputs }) {
@@ -438,7 +434,7 @@ async function finishAudit(plan, useCodex, auditor, { current, head, index, inpu
   fs.writeFileSync(taskFile("code-audit.json"), JSON.stringify(report, null, 2) + "\n");
   const findings = reviewed.findings.map((item) => `- ${item.owner}: ${item.problem}\n  Evidence: ${item.evidence}\n  Fix: ${item.proposedFix}`).join("\n");
   fs.writeFileSync(taskFile("code-audit.md"), `# ${auditor} code audit\n\n${useCodex ? findings : "Final QA: final-qa.md"}\n${unchanged ? "" : "Working tree changed during audit; review again.\n"}\nCODE AUDIT: ${verdict}\n`);
-  setStatus({ step: "audited", auditVerdict: verdict, heartbeat: new Date().toISOString() });
+  setStatus({ step: "audited", auditVerdict: verdict });
   console.log(readFile(taskFile("code-audit.md")));
   return verdict === "PASS" ? 0 : exitCodes.rework;
 }
@@ -448,7 +444,7 @@ async function finishAudit(plan, useCodex, auditor, { current, head, index, inpu
 // step: it only refreshes the graph.
 async function close() {
   setStatus({ phase: "", step: "close" });
-  const graph = await lib.runShellAsync(repoRoot, "graphify update .", { timeout: callTimeoutMs, env: childEnv });
+  const graph = await lib.runShellAsync(repoRoot, "graphify update .", { timeout: callTimeoutMs });
   log(graph.ok ? "graphify update . done" : `graphify update . failed; update the graph after fixing it: ${tail(graph.output, 1000)}`);
   return 0;
 }
@@ -468,9 +464,10 @@ function printChecklist(plan) {
 
 function usage() {
   console.error(`usage:
-  node .codex/autopilot.js check|review|begin|close .codex/plans/<slug>.md
+  node .codex/autopilot.js check|review|begin|close|finish .codex/plans/<slug>.md
+  node .codex/autopilot.js attest .codex/plans/<slug>.md qa|ui
   node .codex/autopilot.js audit .codex/plans/<slug>.md [--retry]
-  node .codex/autopilot.js handoff .codex/plans/<slug>.md [--phase N | --continue] [--thread <id>] [--print]
+  node .codex/autopilot.js handoff .codex/plans/<slug>.md [--phase N | --continue] [--thread <id>]
   node .codex/autopilot.js wait .codex/plans/<slug>.md [--since <iso>] [--timeout <seconds>]
   node .codex/autopilot.js phase|verify .codex/plans/<slug>.md <N>
   node .codex/autopilot.js stop .codex/plans/<slug>.md --reason "<why>"`);
@@ -485,12 +482,12 @@ function findPhase(id) {
 
 // Codex-driven steps are separate processes that share .codex/autopilot/status.json.
 function requireActive({ mark = true } = {}) {
-  if (status.slug !== slug || !["running", "paused", "stuck", "failed", "done"].includes(status.state)) {
+  if (status.slug !== slug || !lib.runStates.includes(status.state)) {
     throw new Usage(`no active run for ${planRel}; run \`node .codex/autopilot.js begin ${planRel}\` first`);
   }
   const changed = Object.entries(gateInputs()).filter(([name, hash]) => status.inputs && status.inputs[name] !== hash).map(([name]) => name);
   if (changed.length) {
-    throw new Stop("failed", `${changed.join(" and ")} changed after the run began. Gates and checks must not be loosened mid-run. If the change was deliberate, run \`node .codex/autopilot.js begin ${planRel}\` again to restart from the new version.`);
+    throw new Stop("failed", `${changed.join(" and ")} changed after the run began. Gates and checks must not be loosened mid-run. If the change was deliberate, run \`node .codex/autopilot.js begin ${planRel}\` again to accept it; the task baseline is kept.`);
   }
   if (mark) setStatus({ state: "running", reason: "" });
 }
@@ -593,10 +590,10 @@ function describeSession(session) {
 }
 
 function queueInto(thread, message, session = { id: thread }) {
-  const result = runCodex(["queue", "--thread", thread, "--message", message, "--resume"], { timeout: 60 * 1000, env: process.env });
+  const result = runCodex(["queue", "--thread", thread, "--message", message, "--resume"], { timeout: 60 * 1000 });
   const output = `${result.stdout || ""}${result.stderr || ""}`.trim();
   saveOutput("queue", result);
-  if (!result.error && result.status === 0 && !/^Error:/m.test(output) && !/failed to resume|resume failed|could not resume/i.test(output)) {
+  if (!lib.queueFailed(result)) {
     recordHandoff("codex queue", thread, message, session);
     console.log(`\nSent to Codex session ${describeSession(session)}:\n  ${message}`);
     if (output) console.log(output);
@@ -613,13 +610,6 @@ async function cmdHandoff() {
     return exitCodes.failed;
   }
   const message = handoffMessage();
-  const paste = () => {
-    recordHandoff("print", "", message);
-    console.log(`\nPaste this into Codex:\n\n${message}\n`);
-    return exitCodes.manual;
-  };
-  if (flags.has("--print")) return paste();
-
   const config = lib.verifyConfig(repoRoot).handoff || {};
   const pinned = flagValue("--thread") || config.thread || "";
   if (!plan.phases.length) throw new Usage("Frontend-only plan: run begin, build the frontend, then audit; no backend handoff is needed.");
@@ -635,14 +625,24 @@ async function cmdHandoff() {
     }
     const selected = flagValue("--phase");
     if (selected && status.phases?.[selected]?.verdict === "PASS" && !flags.has("--continue")) throw new Usage(`Phase ${selected} already passed; do not dispatch it again.`);
-    const found = pinned ? { session: { id: pinned }, others: [] } : await lib.findCodexSession(repoRoot);
-    if (found.error) throw new Stop("failed", `Cannot discover the open Codex terminal: ${found.error}. Resolve the connection before retrying; no hidden duplicate execution was started.`);
+    const found = pinned ? { session: { id: pinned } } : await lib.findCodexSession(repoRoot);
+    // Discovery touches no thread, so any failure there is safe to replace with headless Codex.
+    if (found.error) log(`Could not reach the open Codex terminal (${found.error}); running Codex headlessly instead.`);
     if (found.session) {
       const last = readJson(handoffPath);
       if (last?.via === "codex queue" && last.plan === planRel && last.phase === selected && status.step === "dispatched") throw new Usage("This phase is already queued in the open Codex session; run wait instead of dispatching twice.");
       setStatus({ step: "dispatched" });
-      if (!queueInto(found.session.id, message, found.session)) throw new Stop("failed", "Codex queue dispatch failed. Inspect the queue error before retrying; no second dispatch was attempted.");
-      return 0;
+      if (queueInto(found.session.id, message, found.session)) return 0;
+      // A failed queue may still have delivered the message. Only an idle or closed session is
+      // safe to replace; anything else could run the phase twice.
+      const state = await lib.codexThreadState(found.session.id);
+      if (state.status === "active") {
+        recordHandoff("codex queue", found.session.id, message, found.session);
+        log(`codex queue reported a failure, but session ${found.session.id} is working; treating the phase as dispatched. Run wait.`);
+        return 0;
+      }
+      if (state.error) throw new Stop("failed", `Codex queue failed and the session state is unknown (${state.error}); not starting a second execution. Inspect the queue log, then retry.`);
+      log(`Codex session ${found.session.id} is ${state.status} after a failed queue; running Codex headlessly instead.`);
     }
     recordHandoff("codex exec", "", message);
     console.log(`Running Codex headlessly for ${planRel}${selected ? ` phase ${selected}` : ""}. No open panel is required.`);
@@ -736,7 +736,7 @@ async function cmdWait() {
       const line = `${current.state} | phase ${current.phase || "-"} | ${current.step || "-"}`;
       if (line !== last) console.log(`[${new Date().toISOString()}] ${line}`);
       last = line;
-      if (["done", "paused", "stuck", "failed"].includes(current.state)) {
+      if (current.state !== "running" && lib.runStates.includes(current.state)) {
         const message = current.state === "done" || !thread ? "" : ((await lib.codexThreadState(thread)).lastMessage || "");
         console.log(waitSummary(current, message));
         return { done: 0, paused: 0, stuck: exitCodes.stuck, failed: exitCodes.failed }[current.state];
@@ -805,7 +805,7 @@ async function recordBaseline(plan, tree) {
   const commands = [...new Set([...plan.phases.flatMap((phase) => phase.gates), ...lib.detectChecks(repoRoot)].map(normalizeCommand))];
   if (!commands.length) return;
   log(`baseline: running ${commands.length} gate/check command(s) on the starting tree`);
-  const baseline = await lib.recordBaseline(repoRoot, slug, commands, { tree, timeout: callTimeoutMs, env: childEnv });
+  const baseline = await lib.recordBaseline(repoRoot, slug, commands, { tree, timeout: callTimeoutMs });
   const failing = Object.entries(baseline.commands).filter(([, result]) => !result.ok);
   if (!failing.length) {
     log("baseline: every gate and check passes on the starting tree");
@@ -826,6 +826,15 @@ function leftBehind() {
 }
 
 async function cmdBegin() {
+  // The same task keeps its original baseline, so edits made since the first begin stay in
+  // the reviewed diff. Only the recorded plan and verify.json hashes move to the new versions.
+  if (status.slug === slug && lib.runStates.includes(status.state) && lib.treeExists(repoRoot, status.startTree)) {
+    assertPlanValid(readPlan());
+    setStatus({ inputs: gateInputs() });
+    log(`begin: ${planRel} already has its baseline (${status.startTree.slice(0, 7)}); kept it and accepted the current plan and verify.json. New gates or checks get no baseline credit.`);
+    console.log(`Baseline kept. Continue with: node .codex/autopilot.js ${status.phase ? `verify ${planRel} ${status.phase}` : `handoff ${planRel}`}`);
+    return;
+  }
   const fresh = ["running", "paused"].includes(status.state) && Date.now() - Date.parse(status.updated || 0) < activeTimeoutMs;
   if (fresh && status.slug !== slug && leftBehind()) {
     log(`begin: previous run ${status.plan} left no uncommitted work and nothing is running; closing it`);
@@ -858,17 +867,18 @@ async function cmdBegin() {
 
 
 async function cmdPhase(id = phaseArg) {
-  if (status.slug !== slug || !["running", "paused", "stuck", "failed", "done"].includes(status.state)) await cmdBegin();
+  if (status.slug !== slug || !lib.runStates.includes(status.state)) await cmdBegin();
   requireActive();
   const phase = findPhase(id);
   const phaseBase = snapshot();
   const phases = { ...status.phases };
-  if (phases[phase.id]) {
-    fs.rmSync(taskFile("final-qa.md"), { force: true });
+  // Reworking a passed phase voids the audit and Claude's attested QA and UI evidence.
+  const rework = Boolean(phases[phase.id]);
+  if (rework) {
     fs.rmSync(taskFile("code-audit.json"), { force: true });
     delete phases[phase.id];
   }
-  setStatus({ phase: phase.id, phases, step: "implement", attempt: 0, gateFailures: 0, phaseBase, auditVerdict: null });
+  setStatus({ phase: phase.id, phases, step: "implement", attempt: 0, gateFailures: 0, phaseBase, auditVerdict: null, ...(rework ? { attest: {} } : {}) });
   log(`--- phase ${phase.id}: ${phase.title} (starting snapshot ${phaseBase.slice(0, 7)})`);
   console.log(`Implement phase ${phase.id}, then run: node .codex/autopilot.js verify ${planRel} ${phase.id}`);
   console.log(`If you can't finish it within its scope, run: node .codex/autopilot.js stop ${planRel} --reason "<what blocks it>"`);
@@ -880,7 +890,7 @@ async function cmdVerify(id = phaseArg) {
   if (status.phase !== phase.id || !lib.treeExists(repoRoot, status.phaseBase)) {
     throw new Usage(`phase ${phase.id} wasn't started; run \`node .codex/autopilot.js phase ${planRel} ${phase.id}\` first`);
   }
-  const gate = await runGates(phase);
+  const gate = frontendOwnership(phase) || await runGates(phase);
   if (!gate.ok) {
     const failures = (status.gateFailures || 0) + 1;
     if (failures >= maxGateFailures) {
@@ -917,9 +927,20 @@ async function cmdVerify(id = phaseArg) {
   return exitCodes.rework;
 }
 
+// With Claude in the project, a Codex phase may change frontend files only for type-only fixes
+// the phase lists under **Contract:**. Returns a failed gate, or null when the phase is clean.
+function frontendOwnership(phase) {
+  if (lib.workflowMode(repoRoot) !== "dual") return null;
+  const allowed = new Set(phase.contract);
+  const files = lib.changedFiles(repoRoot, status.phaseBase, snapshot(), lib.workflowPaths).filter((file) => lib.frontendPattern.test(file) && !allowed.has(file));
+  if (!files.length) return null;
+  const summary = `Frontend files changed outside the phase's **Contract:** list: ${files.join(", ")}. Claude builds the frontend; revert these edits.`;
+  return { ok: false, gate: "frontend ownership", output: summary, newLines: files, summary };
+}
+
 // Codex runs this whenever it has to stop before `close`, so Claude's `wait` hears about it.
 function cmdStop() {
-  if (status.slug !== slug || !["running", "paused", "stuck", "failed"].includes(status.state)) {
+  if (status.slug !== slug || !lib.runStates.includes(status.state) || status.state === "done") {
     throw new Usage(`no active run for ${planRel}`);
   }
   const reason = flagValue("--reason") || "Codex stopped (no reason given)";
@@ -941,9 +962,20 @@ async function cmdClose() {
   console.log(`\nTask ${slug} done. ${next}`);
 }
 
+// After the approved commits: archive status.json so the commit and completion gates stop
+// applying and ad-hoc work needs no plan. The archive stays beside it for reference.
+function cmdFinish() {
+  if (status.slug !== slug) throw new Usage(`no run for ${planRel} to finish`);
+  if (status.state === "running" || fs.existsSync(path.join(runDir, "execution.lock"))) throw new Usage("The run is still executing; wait for it or stop it before finishing.");
+  const archive = path.join(runDir, `${slug}.status.json`);
+  fs.renameSync(statusPath, archive);
+  log(`=== finished: ${planRel} (state ${status.state}); status archived to ${path.relative(repoRoot, archive)}`);
+  console.log(`Task ${slug} finished. The workflow gates are off until the next begin.`);
+}
+
 async function main() {
   if (!command) usage();
-  if (!planArg || (["phase", "verify"].includes(command) && !phaseArg)) usage();
+  if (!planArg || (["phase", "verify", "attest"].includes(command) && !phaseArg)) usage();
   const planPath = path.resolve(planArg);
   planRel = path.relative(repoRoot, planPath).split(path.sep).join("/");
   if (!lib.planPattern.test(planRel) || !fs.existsSync(planPath)) {
@@ -964,10 +996,10 @@ async function main() {
 
   logPath = path.join(runDir, `${slug}.log`);
   status = readJson(statusPath) || {};
-  const steps = { begin: cmdBegin, review: cmdReview, audit: async () => {
+  const steps = { begin: cmdBegin, review: cmdReview, attest: cmdAttest, audit: async () => {
     const unlock = executionLock();
     try { return await cmdAudit(); } finally { unlock(); }
-  }, handoff: cmdHandoff, phase: cmdPhase, verify: cmdVerify, stop: cmdStop, close: cmdClose };
+  }, handoff: cmdHandoff, phase: cmdPhase, verify: cmdVerify, stop: cmdStop, close: cmdClose, finish: cmdFinish };
   try {
     process.exitCode = (await steps[command]()) || 0;
   } catch (error) {

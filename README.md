@@ -1,8 +1,8 @@
 # Dual-agent workflow (Claude + Codex)
 
-A Claude Code plugin and standalone installer that lets Claude and Codex collaborate on a Git repository as a team. Claude plans, reviews, and builds the frontend; Codex implements backend logic, standalone functions, and scraping. Local scripts enforce gates and tests between every phase.
+A Claude Code plugin and standalone installer that lets Claude and Codex work on a Git repository as a team. Claude plans, reviews and builds the frontend; Codex implements backend logic, standalone functions and scraping. Local scripts run gates and checks between phases, and every commit needs your approval.
 
-All configuration, logs, and task artifacts remain **strictly local to your clone** via `.git/info/exclude`. Tracked files are never modified without explicit approval.
+All configuration, logs and task artifacts stay **local to your clone** through `.git/info/exclude`. Setup and sync never write a tracked file.
 
 ---
 
@@ -32,12 +32,12 @@ npx github:Jonrei1/dual-agent-workflow --yes
 
 | Context | Command | Description |
 |---|---|---|
-| **Claude Code** | `/dual-agent-workflow:setup` | Set up or reconfigure workflow in current project |
-| **Claude Code** | `/graphify .` | Build or update codebase knowledge graph |
-| **Claude Code** | `/ponytail-review` | Run full senior-dev/QA review on current changes |
+| **Claude Code** | `/dual-agent-workflow:setup` | Set up or reconfigure the workflow in the current project |
+| **Claude Code** | `/graphify .` | Build or update the codebase knowledge graph |
+| **Claude Code** | `/ponytail-review` | Senior-dev/QA review of the current changes |
 | **Codex CLI** | `/hooks` | Inspect and trust workflow and plugin hooks |
-| **Terminal** | `node .codex/autopilot.js check <plan>` | Validate plan format, gates, and constraints |
-| **Terminal** | `npx github:Jonrei1/dual-agent-workflow --dry-run` | Preview setup actions without modifying files |
+| **Terminal** | `node .codex/autopilot.js check <plan>` | Validate plan format, gates and constraints |
+| **Terminal** | `npx github:Jonrei1/dual-agent-workflow --dry-run` | Preview setup actions without changing anything |
 
 ---
 
@@ -46,12 +46,10 @@ npx github:Jonrei1/dual-agent-workflow --yes
 Follow these steps once per project (or clone).
 
 ### Prerequisites
-- **Node.js**: v18+ for installer; v22+ LTS recommended for browser tooling.
-- **Git**: Initialized repository (`git init` if starting fresh).
-- **Accounts**: Active Claude Code and Codex CLI logins (`claude` and `codex login`).
-- **Python** (optional): `uv`, `pipx`, or `pip` if graphify is not yet installed.
-
----
+- **Node.js**: v18+ for the installer; v22+ LTS recommended for browser tooling.
+- **Git**: an initialized repository (`git init` if starting fresh).
+- **Accounts**: Claude Code and Codex CLI logins (`claude` and `codex login`).
+- **Python** (optional): `uv`, `pipx` or `pip` if graphify is not yet installed.
 
 ### Step 1: Install the Plugin or Runner
 - **Via Claude Code**:
@@ -59,32 +57,32 @@ Follow these steps once per project (or clone).
   /plugin marketplace add Jonrei1/dual-agent-workflow
   /plugin install dual-agent-workflow@dual-agent-workflow
   ```
-- **Via NPX**: No prior install needed—run `npx github:Jonrei1/dual-agent-workflow` directly in Step 2.
+- **Via NPX**: no prior install needed; run `npx github:Jonrei1/dual-agent-workflow` directly in Step 2.
 
 ### Step 2: Initialize the Project
-From your project root, execute setup:
+From your project root, run setup:
 ```text
 /dual-agent-workflow:setup --yes
 ```
-*(Or run `npx github:Jonrei1/dual-agent-workflow --yes` in terminal).*
+*(Or run `npx github:Jonrei1/dual-agent-workflow --yes` in a terminal.)*
 
-**What `--yes` installs automatically:**
+**What `--yes` installs:**
 - Global agent CLIs (`@anthropic-ai/claude-code`, `@openai/codex`) if missing.
-- Playwright MCP server and matching Chromium build for headless and `playwright-headed` UI audits.
-- Supporting plugins: **ponytail** (QA/senior reviewer), **taste-skill** (UI/UX direction), and **caveman** (terse token-saving replies).
-- Codebase intelligence: **graphify** CLI and agent skills.
+- Playwright MCP and a matching Chromium, registered as `playwright` (headless) and `playwright-headed` (a visible window).
+- Plugins: **ponytail** (senior dev and QA), **taste-skill** (direction for public and marketing pages) and **caveman** (terse replies).
+- **graphify** CLI and its agent skill.
 - Local orchestration scripts and templates under `.codex/` and `CLAUDE.local.md`.
 
 ### Step 3: Configure Verification Checks
-Setup inspects your project (Node, Python, Go, Rust) and detects build/lint/test commands.
+Setup inspects your project (Node, Python, Go, Rust) and detects build, lint and test commands.
 - If checks are missing or custom, create or edit `.codex/verify.json` (see [Configuration](#configuration)).
-- For frontend apps, define the `ui` block (`startCommand`, `url`, `viewports`).
+- For frontend apps, add the `ui` block (`startCommand`, `url`, `headed`).
 
 ### Step 4: Restart and Trust Hooks
-1. **Restart Claude Code**: Reloads local rules (`CLAUDE.local.md`), hooks, and plugins.
-2. **Open Codex CLI**: Run `/hooks` in Codex and trust the workflow and ponytail hooks.
-3. **Build Code Graph**: Run `/graphify .` in Claude Code to index project symbols.
-4. **Keep Codex Open**: Leave an active Codex session open in the repository; Claude queues tasks directly into it.
+1. **Restart Claude Code**: reloads `CLAUDE.local.md`, the hooks and the plugins.
+2. **Open Codex CLI**: run `/hooks` in Codex and trust the workflow and ponytail hooks.
+3. **Build the code graph**: run `/graphify .` in Claude Code.
+4. **Keep Codex open**: leave a Codex session open in the repository; Claude queues work into it so you can watch.
 
 ---
 
@@ -92,17 +90,18 @@ Setup inspects your project (Node, Python, Go, Rust) and detects build/lint/test
 
 | Flag | Purpose |
 |---|---|
-| `--yes` | Automatically install missing tools, Playwright, Chromium, and plugins without prompts. |
-| `--claude-only` | Configure workflow exclusively for Claude (plans, backend, and frontend). |
-| `--codex-only` | Configure workflow exclusively for Codex (plans and full implementation). |
-| `--project-only` | Write local project files only; skip global tool installs, browser downloads, and MCP setup. |
-| `--tools-only` | Install global tools, Chromium, and user plugins only; leave project files untouched. |
-| `--dry-run` | Output planned actions without writing any files or installing packages. |
-| `--skip-playwright` | Omit Playwright MCP package, Chromium download, and browser registrations. |
-| `--skip-skills` | Omit ponytail, taste-skill, caveman, superpowers, and ui-ux-pro-max helper plugins. |
-| `--skip-graphify` | Omit graphify CLI, skills, and Claude guard hooks. |
-| `--graphify-scope=user\|global` | Specify graphify installation scope non-interactively (default: `user`). |
-| `--root <dir>` | Specify target repository directory if running from outside project root. |
+| `--yes` | Install missing tools, Playwright, Chromium and plugins without prompts. |
+| `--claude-only` | Configure the workflow for Claude alone (plans, backend and frontend). |
+| `--codex-only` | Configure the workflow for Codex alone (plans and full implementation). |
+| `--dual` | Explicitly select both agents (restores them after a single-agent setup). |
+| `--project-only` | Write local project files only; skip tool installs, browser downloads and MCP setup. |
+| `--tools-only` | Install global tools, Chromium and user plugins only; leave project files untouched. |
+| `--dry-run` | Print planned actions without writing files or installing packages. |
+| `--skip-playwright` | Skip the Playwright MCP package, Chromium download and browser registrations. |
+| `--skip-skills` | Skip the ponytail, taste-skill and caveman plugins. |
+| `--skip-graphify` | Skip graphify's skills and Claude's graph guard hooks. |
+| `--graphify-scope=user\|global` | graphify install scope, without a prompt (default: `user`). |
+| `--root <dir>` | Target repository when running from outside its root. |
 
 ---
 
@@ -112,82 +111,70 @@ Setup inspects your project (Node, Python, Go, Rust) and detects build/lint/test
 
 ```mermaid
 flowchart TD
-    you([You]) -->|Describe task| plan["Claude Plans Task<br/>(Graphify search, smallest diff)"]
-    plan --> ask{"Who implements?"}
-    ask -->|Claude implements| direct["Claude edits directly & runs checks"]
-    ask -->|Codex implements| save["Save plan to .codex/plans/<task>.md<br/>Validate via autopilot.js check"]
-    save -->|"handoff --phase 1"| codex["Open Codex Session<br/>(Ponytail mode)"]
+    you([You]) -->|Describe task| plan["Claude plans the task<br/>(graphify, smallest diff)"]
+    plan --> route{"Route by task type"}
+    route -->|UI only| front
+    route -->|Backend, functions, scraping| save["Save plan to .codex/plans/<task>.md<br/>check, then begin"]
+    save -->|"handoff --phase N"| codex["Open Codex session<br/>(headless fallback)"]
 
-    subgraph loop ["Per-Phase Iteration"]
-        codex --> build["Codex builds phase<br/>(Backend / logic only)"]
-        build --> verify["Run project gates & checks"]
+    subgraph loop ["Per-phase loop"]
+        codex --> build["Codex builds the phase<br/>(backend only)"]
+        build --> verify["Gates and project checks"]
         verify -->|"Failure (exit 2)"| build
-        verify -->|"Pass, review due"| align["Headless Claude:<br/>Alignment Review"]
-        verify -->|"Pass, review deferred"| checkpoint
-        align -->|"Rework needed (exit 3)"| build
-        align -->|Pass| checkpoint["Claude reviews diff & requests commit approval"]
-        checkpoint -->|Next phase| codex
+        verify -->|"Pass, review due"| align["Headless Claude:<br/>alignment review"]
+        verify -->|"Pass, review deferred"| paused
+        align -->|"Rework (exit 3)"| build
+        align -->|Pass| paused["Claude reviews the phase<br/>(left uncommitted)"]
+        paused -->|Next phase| codex
     end
 
-    align -->|Final phase passes| close["Update Graphify index"]
-    close --> commitLast["Claude requests approval & commits backend"]
-    commitLast --> front["Claude builds UI (taste-skill)"]
-    front --> audit["Playwright UI audit (headed/headless)"]
-    audit --> qa["Final QA: /ponytail-review"]
-    direct --> qa
-    qa --> finalAudit["Record Claude QA or audit backend with Codex"]
-    finalAudit --> summary["Summary written to .codex/tasks/"]
-    summary --> done([Ready for production])
+    paused -->|Last phase| front["Claude builds the frontend"]
+    front --> uiAudit["Playwright UI audit, attest ui"]
+    uiAudit --> qa["Final QA: /ponytail-review, attest qa"]
+    qa --> finalAudit["autopilot audit:<br/>Claude's QA, or Codex backend audit"]
+    finalAudit --> commits["One commit per phase,<br/>each with your approval"]
+    commits --> finish["finish, then task summary"]
 ```
 
 ### Division of Responsibilities
 
 | Component | Responsibility |
 |---|---|
-| **Claude Code** (Interactive) | Planning, task routing, UI implementation, Playwright browser audits, final QA pass, commit approvals. |
-| **Codex CLI** (Interactive preferred) | Backend implementation and read-only backend audits for high-risk or Codex-reviewed plans. |
-| **Headless Claude** (Read-Only) | Verification step grading Codex's implementation against plan acceptance criteria. |
-| **ponytail** | Senior developer and QA reviewer plugin enforcing minimal diffs and clean architecture. |
-| **taste-skill** | UI/UX design direction for clean interfaces when Claude builds frontends. |
-| **caveman** | Enforces terse chat output to conserve context and reduce token costs. |
-| **Playwright MCP** | Real-browser functional audits (`playwright` headless or `playwright-headed` visible window). |
-| **graphify** | Code dependency graph enabling targeted context search instead of reading broad directories. |
-| **autopilot.js** | Local orchestration script running test gates, phase handoffs, and verification. |
+| **Claude Code** (interactive) | Planning, task routing, UI implementation, Playwright audits, final QA, commit approvals. |
+| **Codex CLI** (interactive preferred) | Backend implementation, plus read-only backend audits for high-risk or Codex-reviewed plans. |
+| **Headless Claude** (read-only) | Alignment review of Codex's work against the plan. |
+| **ponytail** | Keeps changes small; `/ponytail-review` is the QA pass. |
+| **taste-skill** | Design direction for public and marketing pages only; app screens reuse existing components. |
+| **caveman** | Terse chat replies; code, commits, plans and reports stay normal prose. |
+| **Playwright MCP** | Real-browser UI audits (`playwright` headless or `playwright-headed`). |
+| **graphify** | Code graph for "where is" and "what depends on" questions. |
+| **autopilot.js** | Local driver: baselines, gates, handoffs, verification, audit. |
 
 ---
 
 ## Daily Task Workflow
 
 1. **Describe the task** to Claude Code.
-   - Claude inspects the codebase with `/graphify` and creates a phased plan.
-   - Claude routes backend work to Codex and frontend work to itself automatically, without a handoff question.
-   - For UI tasks, Claude asks whether to run browser audits **headed** (visible window) or **headless**.
-2. **Plan Validation**:
-   - Plan is saved to `.codex/plans/<task>.md` and verified with `autopilot.js check`.
-   - Backend phases are strictly decoupled from frontend deliverables.
-3. **Phase Execution (Codex)**:
-   - Claude records the baseline and queues Phase 1 to your open Codex CLI via `codex queue --resume`, so you can watch it work. With no open session, it runs Codex headlessly. Connection errors are reported rather than starting duplicate work.
-   - Codex implements the phase inside the defined scope.
-   - Automated test gates and project checks execute locally.
-4. **Alignment Verification**:
-   - Headless Claude evaluates the whole task diff on the last phase. High-risk plans review each phase.
-   - If rework is needed, Codex receives actionable feedback.
-5. **Interactive Checkpoints**:
-   - Claude presents the phase diff and asks for approval before creating a Git commit.
-   - Approved phases are committed; Claude then triggers the next phase handoff.
-6. **Frontend & UI Audit (Claude)**:
-   - Claude builds the frontend per UI specifications.
-   - Claude audits the UI with Playwright across specified viewports and fixes defects.
-7. **Final QA & Summary**:
-   - Claude runs `/ponytail-review` across the full diff and records the verdict in `.codex/verify/<slug>/final-qa.md`, then calls `autopilot.js audit PLAN`.
-   - For plans with backend phases and `risk: high` or `review: codex`, Codex audits the backend diff in the open terminal or headless fallback. For UI-only and other plans, the audit records Claude's `QA: PASS`. A current audit PASS is required before completion.
-   - A task summary is generated in `.codex/tasks/<date>-<task>.md`.
+   - Claude plans it and routes backend work to Codex and frontend work to itself, without asking who implements.
+   - Small self-contained fixes need no plan.
+   - UI audits run headless unless `ui.headed` in `.codex/verify.json` (or the plan's `- Browser:`) says headed. Claude asks once if it is unset.
+2. **Plan validation**: the plan is saved to `.codex/plans/<task>.md` and checked with `autopilot.js check`. Phases are backend only; a phase may list shared types and frontend call sites under `**Contract:**` for type-only fixes.
+3. **Phase execution (Codex)**:
+   - `begin` records the task baseline. Running it again for the same task keeps that baseline.
+   - Claude queues each phase into your open Codex CLI (`codex queue --resume`) so you can watch. With no open session, or if the session can't be reached, Codex runs headlessly.
+   - Codex implements the phase; gates and project checks run locally. Frontend edits outside the phase's Contract fail the gate.
+4. **Alignment review**: headless Claude reviews the whole task diff on the last phase (each phase for high-risk plans). Rework goes back to Codex.
+5. **Frontend & UI audit (Claude)**: Claude builds the frontend, audits it with Playwright at the plan's viewports, then runs `autopilot.js attest <plan> ui`.
+6. **Final QA & audit**:
+   - Claude runs `/ponytail-review` over the full diff, records `QA: PASS` in `.codex/verify/<slug>/final-qa.md` and runs `autopilot.js attest <plan> qa`.
+   - `autopilot.js audit` reruns the checks. For plans with backend phases and `risk: high` or `review: codex`, Codex audits the backend diff; otherwise the audit records Claude's QA. Attestations are bound to the reviewed tree, so any later edit needs a new pass.
+7. **Commits & finish**: after the audit passes, Claude proposes one commit per phase, each with your approval. Then `autopilot.js finish` archives the run, and a summary is written to `.codex/tasks/<date>-<task>.md`.
 
 ---
 
 ## Configuration
 
-Configure project checks and verification behavior in `.codex/verify.json`:
+Configure checks and verification in `.codex/verify.json`:
 
 ```json
 {
@@ -205,20 +192,20 @@ Configure project checks and verification behavior in `.codex/verify.json`:
   "ui": {
     "startCommand": "npm run dev",
     "url": "http://localhost:3000",
-    "viewports": [375, 1280],
     "headed": false
   },
   "handoff": {}
 }
 ```
 
-- `checks`: Commands executed during phase verification (`[]` disables project checks).
-- `parallelChecks`: Set to `false` if test runners conflict when run concurrently.
-- `alignment.riskPaths`: Glob patterns triggering Opus alignment instead of Sonnet.
-- `ui`: Dev server command, URL, viewports, and default browser mode.
-- `handoff.thread`: Optional explicit session to use; normally the open session in this repository is discovered automatically. Omit the handoff block unless pinning a session.
+- `checks`: commands run during phase verification (`[]` disables project checks).
+- `parallelChecks`: set to `false` if test runners conflict when run concurrently.
+- `baseline`: set to `false` to make every failure block, even ones that existed before the task.
+- `alignment.riskPaths`: globs that switch the alignment review to the risk model.
+- `ui`: dev server command, URL and default browser mode. Viewports come from the plan (`375, 1280` by default).
+- `handoff.thread`: an explicit Codex session to use; normally the open session in this repository is found automatically.
 
-Verify detected checks at any time:
+Check the detected commands at any time:
 ```sh
 node .codex/hooks/claude-verify.js --print-checks
 ```
@@ -227,20 +214,20 @@ node .codex/hooks/claude-verify.js --print-checks
 
 ## Cost of a Run
 
-- **Dual-agent mode**: One headless Claude alignment call per task with backend phases, or one per phase for high-risk plans, plus any reworks. Only plans with backend phases and `risk: high` or `review: codex` use a final Codex audit. Claude runs the UI audit in your interactive session.
+- **Dual-agent mode**: one headless Claude alignment call per task with backend phases, or one per phase for high-risk plans, plus any reworks. Only plans with backend phases and `risk: high` or `review: codex` add a final Codex audit. Claude runs the UI audit in your interactive session.
 - **Single-agent modes**:
-  - `--codex-only`: One read-only `codex exec` alignment call on the final phase, or one per phase for high-risk plans, plus any reworks.
-  - `--claude-only`: 0 headless verification calls.
-- Phase gates and check failures before alignment trigger no model calls.
+  - `--codex-only`: one read-only `codex exec` alignment call on the final phase, or one per phase for high-risk plans, plus any reworks.
+  - `--claude-only`: no headless verification calls.
+- Gate and check failures before alignment trigger no model calls.
 
 ---
 
 ## Several developers, one repo
 
-- **Zero Git Pollution**: All workflow files (`.codex/`, `CLAUDE.local.md`, logs, plans) are excluded via `.git/info/exclude`. Your `git status` stays clean.
-- **No Direct Tracked File Edits**: The installer and sync script never write to tracked files.
-- **Explicit Commits Only**: Agents never commit without your interactive review and approval.
-- **Git Worktree Support**: For parallel tasks, create a worktree (`git worktree add ../feature-branch`). The workflow auto-syncs settings to new worktrees.
+- **No git pollution**: workflow files (`.codex/`, `CLAUDE.local.md`, logs, plans) are excluded through `.git/info/exclude`.
+- **No tracked-file edits**: the installer and sync never write tracked files.
+- **Explicit commits only**: agents never commit without your approval.
+- **Worktrees**: one run per worktree. For parallel tasks, `git worktree add ../feature-branch`; the workflow syncs into new worktrees.
 
 ---
 
@@ -248,26 +235,28 @@ node .codex/hooks/claude-verify.js --print-checks
 
 | Problem | Solution |
 |---|---|
-| **Codex does not receive work** | Check the saved workflow mode. Use setup with `--dual --project-only` to restore both agents, then restart Claude. Open sessions are discovered in the repo or a subfolder and resumed automatically. Inspect queue logs for connection/resume errors. |
-| **Playwright browser missing / failed audit** | Run `/dual-agent-workflow:setup --yes --tools-only` to ensure Chromium and Playwright MCP are installed. |
-| **Headed browser fails to open on Linux** | Ensure a display server is running (`DISPLAY` or `WAYLAND_DISPLAY` set), or configure `"headed": false` in `.codex/verify.json`. |
-| **Checks fail concurrently** | Set `"parallelChecks": false` in `.codex/verify.json`. |
-| **Manifest warning during session start** | If `.codex/workflow-manifest.json` was committed accidentally, run `git rm --cached .codex/workflow-manifest.json` and re-run setup. |
-| **Missing ponytail, taste-skill, or caveman** | Run `/dual-agent-workflow:setup --yes --tools-only` to reinstall user-scope plugins. |
+| **Codex does not receive work** | Check the saved workflow mode; run setup with `--dual --project-only` to restore both agents, then restart Claude. Open sessions in the repo or a subfolder are found automatically; otherwise Codex runs headlessly. Inspect the queue log for resume errors. |
+| **Playwright browser missing** | Run `/dual-agent-workflow:setup --yes --tools-only`. |
+| **Headed browser fails to open on Linux** | Make sure a display server runs (`DISPLAY` or `WAYLAND_DISPLAY`), or set `"headed": false`. |
+| **Checks fail concurrently** | Set `"parallelChecks": false`. |
+| **Audit says QA or UI isn't attested** | Finish QA or the UI audit on the current code, then run `autopilot.js attest <plan> qa` or `ui`. |
+| **Gates still apply after a task** | Run `node .codex/autopilot.js finish <plan>` once its commits are done. |
+| **Manifest warning during session start** | If `.codex/workflow-manifest.json` was committed, run `git rm --cached .codex/workflow-manifest.json` and re-run setup. |
+| **Missing ponytail, taste-skill or caveman** | Run `/dual-agent-workflow:setup --yes --tools-only`. |
 
 ---
 
 ## Upgrading
 
-### From v4.x
-Plugin sessions sync automatically on start. To update the plugin:
+### From v4.x to v5
+Plugin sessions sync projects set up with v4.0 or later automatically. To update the plugin:
 ```text
 /plugin update dual-agent-workflow
 ```
-Then restart Claude Code.
+Then restart Claude Code. v5 no longer installs superpowers or ui-ux-pro-max and removes the activity band, which redirected WebSearch to Codex; uninstall those plugins yourself if no other project uses them.
 
-### From v3.x or legacy `claude-codex-workflow`
-Uninstall legacy package and add the new repository:
+### From v3.x or the legacy `claude-codex-workflow`
+Sync no longer migrates these. Uninstall the legacy package and set the project up again:
 ```text
 /plugin uninstall claude-codex-workflow@claude-codex-workflow
 /plugin marketplace remove claude-codex-workflow
@@ -275,14 +264,14 @@ Uninstall legacy package and add the new repository:
 /plugin install dual-agent-workflow@dual-agent-workflow
 /dual-agent-workflow:setup --yes
 ```
+Remove any old workflow sections from tracked `CLAUDE.md`, `AGENTS.md` or `.gitignore` in a normal team commit.
 
 ---
 
 ## Development
 
-Run test suite (Vitest):
+Run the test suite (Node's built-in test runner, no dependencies):
 ```sh
-npm install
 npm test
 ```
-*Tests use mock agent CLIs and isolated scratch environments without making remote API calls or altering your machine's configuration.*
+*Tests use mock agent CLIs and scratch repositories; they make no remote calls and don't touch your machine's configuration.*

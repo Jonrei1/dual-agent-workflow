@@ -1,5 +1,7 @@
 "use strict";
 
+require("./setup");
+const { test } = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -104,7 +106,7 @@ test("setup in a fresh repo writes no Codex hooks file unless Codex works alone"
 
 const manifestMode = (dir) => JSON.parse(read(dir, ".codex/workflow-manifest.json")).mode;
 
-test.each(["--dual", "--claude-only"])("%s installs and excludes the Claude UI files; switching to Codex removes them", (mode) => {
+for (const mode of ["--dual", "--claude-only"]) test(`${mode} installs and excludes the Claude UI files; switching to Codex removes them`, () => {
   const dir = gitRepo();
   const files = [".claude/commands/execute-ui-plan.md", ".claude/rules/frontend-ai-slop.md"];
   const setup = (flag) => {
@@ -130,7 +132,7 @@ test.each(["--dual", "--claude-only"])("%s installs and excludes the Claude UI f
   }
 });
 
-test.each(["--dual", "--claude-only"])("%s keeps Claude UI ownership after a failed setup, retry, update and mode switch", (mode) => {
+for (const mode of ["--dual", "--claude-only"]) test(`${mode} keeps Claude UI ownership after a failed setup, retry, update and mode switch`, () => {
   const dir = gitRepo();
   const files = [".claude/commands/execute-ui-plan.md", ".claude/rules/frontend-ai-slop.md"];
   write(dir, ".claude/settings.local.json", "invalid json");
@@ -160,10 +162,7 @@ test.each(["--dual", "--claude-only"])("%s keeps Claude UI ownership after a fai
   for (const file of files) assert.ok(!fs.existsSync(path.join(dir, file)), file);
 });
 
-test.each([
-  ["--dual", false], ["--claude-only", false],
-  ["--dual", true], ["--claude-only", true],
-])("%s preserves unowned Claude UI files on setup and sync (sync: %s)", (mode, sync) => {
+for (const [mode, sync] of [["--dual", false], ["--claude-only", false], ["--dual", true], ["--claude-only", true]]) test(`${mode} preserves unowned Claude UI files on setup and sync (sync: ${sync})`, () => {
   const dir = gitRepo();
   const files = [".claude/commands/execute-ui-plan.md", ".claude/rules/frontend-ai-slop.md"];
   if (sync) write(dir, ".codex/workflow-manifest.json", JSON.stringify({ mode: mode === "--dual" ? "dual" : "claude", guards: false, files: [] }));
@@ -295,39 +294,35 @@ test("a Codex-only plan may build the frontend inside its phases", () => {
   assert.ok(lib.planChecklist(dir, "add-badge", text).some((item) => !item.ok && /backend only/.test(item.item)), "with Claude, the same plan is rejected");
 });
 
-test("upgrade removes workflow hooks from project and user files, preserving other hooks", () => {
+test("setup drops the graphify guard from the project's Codex hooks and leaves the user file alone", () => {
   const dir = gitRepo();
-  const other = { type: "command", command: "echo unrelated" };
-  const old = { type: "command", command: "node .codex/hooks/claude-verify.js" };
+  const other = { matcher: "*", hooks: [{ type: "command", command: "echo unrelated" }] };
   const guard = { matcher: "Bash|Grep", hooks: [{ type: "command", command: "\"C:/py dir/graphify.exe\" hook-guard search" }] };
-  const config = { hooks: { Stop: [{ matcher: "*", hooks: [old, other] }, { hooks: [{ ...old, command: "old launcher", commandWindows: old.command }] }], PreToolUse: [guard] } };
-  write(dir, ".codex/hooks.json", JSON.stringify(config));
+  const config = JSON.stringify({ hooks: { Stop: [other], PreToolUse: [guard] } });
+  write(dir, ".codex/hooks.json", config);
   const userFile = path.join(dir, "..", `${path.basename(dir)}-codex-home`, "hooks.json");
   fs.mkdirSync(path.dirname(userFile), { recursive: true });
-  fs.writeFileSync(userFile, JSON.stringify(config));
+  fs.writeFileSync(userFile, config);
   const result = install(dir);
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
-  for (const file of [path.join(dir, ".codex/hooks.json"), userFile]) {
-    const hooks = JSON.parse(fs.readFileSync(file, "utf8")).hooks;
-    assert.deepStrictEqual(hooks.Stop, [{ matcher: "*", hooks: [other] }]);
-  }
-  assert.ok(!JSON.parse(read(dir, ".codex/hooks.json")).hooks.PreToolUse, "the project file loses the graphify guard Codex can't use");
-  assert.deepStrictEqual(JSON.parse(fs.readFileSync(userFile, "utf8")).hooks.PreToolUse, [guard], "the user file only loses the old Stop hook");
+  const hooks = JSON.parse(read(dir, ".codex/hooks.json")).hooks;
+  assert.deepStrictEqual(hooks.Stop, [other]);
+  assert.ok(!hooks.PreToolUse, "the project file loses the graphify guard Codex can't use");
+  assert.strictEqual(fs.readFileSync(userFile, "utf8"), config, "the user file is never touched");
   const before = read(dir, ".codex/hooks.json");
   assert.strictEqual(install(dir).status, 0);
   assert.strictEqual(read(dir, ".codex/hooks.json"), before);
 });
 
-test("upgrade only points out the old Stop hook in a tracked .codex/hooks.json", () => {
+test("a tracked .codex/hooks.json is never edited", () => {
   const dir = gitRepo();
-  const legacy = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "node .codex/hooks/claude-verify.js" }] }] } });
-  write(dir, ".codex/hooks.json", legacy);
+  const tracked = JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash|Grep", hooks: [{ type: "command", command: "graphify hook-guard search" }] }] } });
+  write(dir, ".codex/hooks.json", tracked);
   git(dir, "add", ".codex/hooks.json");
-  git(dir, "commit", "-qm", "legacy hooks");
+  git(dir, "commit", "-qm", "tracked hooks");
   const result = install(dir);
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
-  assert.strictEqual(read(dir, ".codex/hooks.json"), legacy, "a tracked file is never edited");
-  assert.match(result.stdout, /\.codex\/hooks\.json \(old workflow\): still has the previous version's Stop hook/);
+  assert.strictEqual(read(dir, ".codex/hooks.json"), tracked);
   assert.strictEqual(git(dir, "status", "--porcelain", "--untracked-files=all"), "");
 });
 
@@ -430,10 +425,9 @@ test("pickCodexSession picks the newest of the user's own sessions in the repo",
     liveThread("subagent", repo, { parentThreadId: "new-match", updatedAt: 9000 }),
     liveThread("title", repo, { ephemeral: true, threadSource: "thread_title", updatedAt: 9000 }),
   ];
-  const { session, others } = lib.pickCodexSession(threads, repo);
+  const { session } = lib.pickCodexSession(threads, repo);
   assert.strictEqual(session.id, "new-match");
   assert.strictEqual(session.status, "idle");
-  assert.deepStrictEqual(others.map((other) => other.id), ["old-match"]);
   assert.strictEqual(lib.pickCodexSession(threads, path.join(repo, "..", "nowhere")).session, null);
   const terminal = lib.pickCodexSession([...threads, liveThread("visible-terminal", repo, { source: "cli", updatedAt: 2000 })], repo);
   assert.strictEqual(terminal.session.id, "visible-terminal", "an open CLI is preferred over a newer IDE session");
@@ -469,16 +463,9 @@ function autopilot(dir, args, env = {}) {
 test("handoff refuses a plan that fails the checklist", () => {
   const dir = workflowRepo();
   write(dir, ".codex/plans/add-badge.md", goodPlan.replace("**Covers:** A1", ""));
-  const result = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--print"]);
+  const result = autopilot(dir, ["handoff", ".codex/plans/add-badge.md"]);
   assert.strictEqual(result.status, 1, result.stdout);
   assert.match(result.stdout, /Not handed off/);
-});
-
-test("handoff --print exits 5 with the paste line", () => {
-  const dir = workflowRepo();
-  const result = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--print"]);
-  assert.strictEqual(result.status, 5, result.stdout + result.stderr);
-  assert.match(result.stdout, /Execute \.codex\/plans\/add-badge\.md\. Follow \.codex\/workflow\/CODEX\.md, section Full plan execution\./);
 });
 
 // A codex stand-in (tests/fixtures/fake-codex.js) on PATH. Its app-server serves the threads
@@ -538,24 +525,36 @@ test("a queued phase is resumed visibly and cannot be queued twice", () => {
   assert.match(result.stderr, /already queued/);
 });
 
-test("queue failure reports a blocker without a paste step or duplicate execution", () => {
+test("a failed queue into an idle session falls back to headless Codex once", () => {
   const dir = workflowRepo();
-  const codex = fakeCodex({ threads: [liveThread(liveId, dir)], queueCode: 1 });
-  const result = autopilot(dir, ["handoff", ".codex/plans/add-badge.md"], codex.env);
-  assert.strictEqual(result.status, 1, result.stdout + result.stderr);
-  assert.match(result.stdout, /codex queue .* failed/);
+  const codex = fakeCodex({ threads: [liveThread(liveId, dir)], queueCode: 1, execute: true });
+  const claude = fakeClaude();
+  const env = { PATH: `${codex.env.PATH.split(path.delimiter)[0]}${path.delimiter}${claude.env.PATH}` };
+  const result = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--phase", "1"], env);
+  assert.match(result.stdout, /is idle after a failed queue; running Codex headlessly instead/);
   assert.doesNotMatch(result.stdout, /Paste this into Codex/);
-  assert.match(fs.readFileSync(codex.argsFile, "utf8"), /^queue /);
+  assert.ok(JSON.parse(fs.readFileSync(codex.argsFile, "utf8")).includes("workspace-write"));
+  assert.strictEqual(JSON.parse(read(dir, ".codex/autopilot/handoff.json")).via, "codex exec");
 });
 
-test("unreachable app-server reports the connection error without silently running headlessly", () => {
+test("a failed queue into a busy session counts as dispatched and never runs the phase twice", () => {
   const dir = workflowRepo();
-  const codex = fakeCodex({ proxyCode: 1 });
-  const result = autopilot(dir, ["handoff", ".codex/plans/add-badge.md"], codex.env);
-  assert.strictEqual(result.status, 1, result.stdout + result.stderr);
-  assert.match(result.stdout, /Cannot discover the open Codex terminal/);
-  assert.doesNotMatch(result.stdout, /Paste this|Running Codex headlessly/);
-  assert.ok(!fs.existsSync(codex.argsFile));
+  const codex = fakeCodex({ threads: [liveThread(liveId, dir, { status: { type: "active", activeFlags: [] } })], queueCode: 1 });
+  const result = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--phase", "1"], codex.env);
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  assert.match(fs.readFileSync(codex.argsFile, "utf8"), /^queue /);
+  assert.strictEqual(JSON.parse(read(dir, ".codex/autopilot/handoff.json")).thread, liveId);
+});
+
+test("an unreachable app-server says so, then runs Codex headlessly", () => {
+  const dir = workflowRepo();
+  const codex = fakeCodex({ proxyCode: 1, execute: true });
+  const claude = fakeClaude();
+  const env = { PATH: `${codex.env.PATH.split(path.delimiter)[0]}${path.delimiter}${claude.env.PATH}` };
+  const result = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--phase", "1"], env);
+  assert.match(result.stdout, /Could not reach the open Codex terminal/);
+  assert.match(result.stdout, /Running Codex headlessly/);
+  assert.strictEqual(JSON.parse(read(dir, ".codex/autopilot/handoff.json")).via, "codex exec");
 });
 
 test("wait returns when the run is done, with a summary, and 4 when it's stuck", () => {
@@ -681,8 +680,11 @@ test("normal-risk backend execution requires final Claude QA and makes no Codex 
   assert.strictEqual(result.status, 1);
   assert.match(result.stderr, /final-qa\.md/);
   write(dir, ".codex/verify/fix-label/final-qa.md", "QA: NEEDS REWORK\n");
+  assert.match(step(dir, ["attest", "qa"], env).stderr, /QA: PASS/);
   assert.strictEqual(step(dir, ["audit"], env).status, 1);
   write(dir, ".codex/verify/fix-label/final-qa.md", "QA: PASS\n");
+  assert.match(step(dir, ["audit"], env).stderr, /doesn't cover the current tree/, "an unattested PASS doesn't count");
+  assert.strictEqual(step(dir, ["attest", "qa"], env).status, 0);
   result = step(dir, ["audit"], env);
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
   const audit = JSON.parse(read(dir, ".codex/verify/fix-label/code-audit.json"));
@@ -700,7 +702,7 @@ test("normal-risk backend execution requires final Claude QA and makes no Codex 
   assert.match(step(dir, ["audit"], env).stderr, /every backend phase must pass verification/i);
   assert.ok(!fs.existsSync(path.join(dir, ".codex/verify/fix-label/code-audit.json")));
   assert.strictEqual(step(dir, ["verify", "1"], env).status, 0);
-  assert.match(step(dir, ["audit"], env).stderr, /final-qa\.md/);
+  assert.match(step(dir, ["audit"], env).stderr, /final-qa\.md doesn't cover the current tree/, "rework voids the attested QA");
 });
 
 test("begin reuses a task branch from the remote default and leaves other branches alone", () => {
@@ -719,6 +721,8 @@ test("begin reuses a task branch from the remote default and leaves other branch
     return status.branch;
   };
   assert.strictEqual(begin(), "task/fix-label");
+  assert.strictEqual(step(dir, ["stop", "--reason", "switching task"]).status, 4);
+  assert.strictEqual(step(dir, ["finish"]).status, 0);
   git(dir, "switch", "feature/existing");
   assert.strictEqual(begin(), "feature/existing");
 });
@@ -825,6 +829,8 @@ test("the Codex audit uses the open CLI, covers committed backend changes and ex
   write(dir, "src/components/page.ts", "export const label = 'right';\n");
   assert.match(step(dir, ["audit"]).stderr, /Frontend files changed/);
   write(dir, ".codex/verify/fix-label/final-ui-audit.md", "UI AUDIT: PASS\n");
+  assert.match(step(dir, ["audit"]).stderr, /attest .* ui after the UI audit passes/);
+  assert.strictEqual(step(dir, ["attest", "ui"]).status, 0);
   const codex = fakeCodex({ threads: [liveThread(liveId, dir)], audit: { verdict: "PASS", findings: [] } });
   const result = step(dir, ["audit"], { ...codex.env, CCW_WAIT_POLL_MS: "10" });
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
@@ -835,6 +841,8 @@ test("the Codex audit uses the open CLI, covers committed backend changes and ex
   assert.doesNotMatch(diff, /src\/(?:Page\.jsx|components\/page\.ts)/);
   assert.match(read(dir, ".codex/verify/fix-label/code-audit-request.md"), /Frontend work belongs to Claude and is out of scope/);
   assert.deepStrictEqual(completion(dir, { hook_event_name: "Stop" }), {});
+  const statusFile = ".codex/autopilot/status.json";
+  write(dir, statusFile, JSON.stringify({ ...JSON.parse(read(dir, statusFile)), state: "done" }));
   write(dir, "src/label.js", "exports.label = 'wrong again';\n");
   assert.strictEqual(completion(dir, { hook_event_name: "Stop" }).decision, "block");
   assert.ok(!completion(dir, { hook_event_name: "Stop", stop_hook_active: true }).decision, "no infinite Stop loop");
@@ -844,43 +852,19 @@ test("the Codex audit uses the open CLI, covers committed backend changes and ex
   assert.match(retried.stdout, /invalid findings.*Retrying the read-only audit headlessly/);
 });
 
-test("a failed audit queue falls back to a read-only exec while publishing progress", async () => {
+test("a failed audit queue falls back to a read-only exec", () => {
   const dir = gateRepo("", highRiskGatePlan);
   assert.strictEqual(step(dir, ["begin"]).status, 0);
   assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
   write(dir, "src/label.js", "exports.label = 'right';\n");
   assert.strictEqual(step(dir, ["verify", "1"], fakeClaude().env).status, 0);
   const codex = fakeCodex({ threads: [liveThread(liveId, dir)], queueCode: 1 });
-  const statusFile = ".codex/autopilot/status.json";
-  const child = spawn(process.execPath, [path.join(dir, ".codex/autopilot.js"), "audit", ".codex/plans/fix-label.md"], {
-    cwd: dir, env: { ...process.env, ...codex.env, CCW_WAIT_POLL_MS: "10" },
-  });
-  let output = "";
-  let progress;
-  child.stdout.on("data", (chunk) => { output += chunk; });
-  child.stderr.on("data", (chunk) => { output += chunk; });
-  const poll = setInterval(() => {
-    try {
-      const status = JSON.parse(read(dir, statusFile));
-      if (status.step === "audit" && status.heartbeat > status.auditStartedAt) progress = status;
-    } catch { /* The status file may be between writes. */ }
-  }, 10);
-  try {
-    const code = await new Promise((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", resolve);
-    });
-    assert.strictEqual(code, 0, output);
-  } finally {
-    clearInterval(poll);
-  }
-  assert.match(output, /Could not queue and resume.*Running headlessly/);
-  assert.match(output, /Final code audit started/);
+  const result = step(dir, ["audit"], { ...codex.env, CCW_WAIT_POLL_MS: "10" });
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Could not queue and resume.*Running headlessly/);
+  assert.match(result.stdout, /Final code audit started/);
   assert.deepStrictEqual(JSON.parse(fs.readFileSync(codex.argsFile, "utf8")).slice(0, 4), ["exec", "--sandbox", "read-only", "--ephemeral"]);
-  assert.ok(progress, "the heartbeat advanced while the audit was running");
-  assert.strictEqual(new Date(progress.heartbeat).toISOString(), progress.heartbeat);
-  const final = JSON.parse(read(dir, statusFile));
-  assert.strictEqual(final.auditStartedAt, progress.auditStartedAt);
+  const final = JSON.parse(read(dir, ".codex/autopilot/status.json"));
   assert.strictEqual(final.step, "audited");
   assert.strictEqual(final.auditVerdict, "PASS");
 });
@@ -967,26 +951,32 @@ test("frontend-only plans require Playwright and Claude QA even with review: cod
   const codex = fakeCodex();
   assert.strictEqual(autopilot(dir, ["audit", plan], codex.env).status, 1);
   write(dir, ".codex/verify/add-badge/final-ui-audit.md", "UI AUDIT: PASS\n");
+  assert.strictEqual(autopilot(dir, ["attest", plan, "ui"]).status, 0);
   assert.strictEqual(autopilot(dir, ["audit", plan], codex.env).status, 1);
   write(dir, ".codex/verify/add-badge/final-qa.md", "QA: PASS\n");
+  assert.strictEqual(autopilot(dir, ["attest", plan, "qa"]).status, 0);
   const result = autopilot(dir, ["audit", plan], codex.env);
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
   assert.ok(!fs.existsSync(codex.argsFile));
   assert.deepStrictEqual(completion(dir, { hook_event_name: "Stop" }), {});
 });
 
-test("session checks exempt read-only and documentation edits, detect unplanned code, and report blockers", () => {
+test("the completion gate allows ad-hoc edits, blocks an unaudited run, reports blockers and stops after finish", () => {
   const dir = gateRepo("");
   completion(dir, { hook_event_name: "SessionStart" });
-  write(dir, "settings.json", "{}\n");
-  write(dir, "README.md", "Documentation only\n");
-  assert.deepStrictEqual(completion(dir, { hook_event_name: "Stop" }), {});
-  write(dir, "src/unplanned.js", "throw Error('unplanned');\n");
-  assert.match(completion(dir, { hook_event_name: "Stop" }).reason, /without a recorded task/);
+  write(dir, "src/adhoc.js", "exports.fix = 1;\n");
+  assert.deepStrictEqual(completion(dir, { hook_event_name: "Stop" }), {}, "no run: ad-hoc edits are allowed");
   assert.strictEqual(step(dir, ["begin"]).status, 0);
-  assert.match(completion(dir, { hook_event_name: "Stop" }).reason, /before begin/);
-  assert.strictEqual(step(dir, ["stop", "--reason", "missing credentials"]).status, 4);
-  assert.match(completion(dir, { hook_event_name: "Stop" }).systemMessage, /blocked, not complete/);
+  assert.deepStrictEqual(completion(dir, { hook_event_name: "Stop" }), {}, "a running phase isn't complete yet");
+  const statusFile = ".codex/autopilot/status.json";
+  write(dir, statusFile, JSON.stringify({ ...JSON.parse(read(dir, statusFile)), state: "done" }));
+  write(dir, "src/label.js", "exports.label = 'unaudited';\n");
+  assert.match(completion(dir, { hook_event_name: "Stop" }).reason, /audit/);
+  write(dir, statusFile, JSON.stringify({ ...JSON.parse(read(dir, statusFile)), state: "stuck", reason: "missing credentials" }));
+  assert.match(completion(dir, { hook_event_name: "Stop" }).systemMessage, /missing credentials/);
+  assert.strictEqual(step(dir, ["finish"]).status, 0);
+  assert.ok(fs.existsSync(path.join(dir, ".codex/autopilot/fix-label.status.json")));
+  assert.deepStrictEqual(completion(dir, { hook_event_name: "Stop" }), {}, "finish switches the gate off");
 });
 
 test("session discovery accepts a CLI opened in a repository subfolder, not another worktree", () => {
@@ -1039,7 +1029,7 @@ test("completion hooks are installed idempotently and single-agent modes make no
   assert.deepStrictEqual(completion(dir, { hook_event_name: "Stop" }), {});
   assert.strictEqual(install(dir, ["--dual"]).status, 0);
   assert.strictEqual(JSON.parse(read(dir, ".codex/workflow-manifest.json")).mode, "dual");
-  assert.match(completion(dir, { hook_event_name: "SessionStart" }).hookSpecificOutput.additionalContext, /Automatically route backend/);
+  assert.match(completion(dir, { hook_event_name: "SessionStart" }).hookSpecificOutput.additionalContext, /route backend/);
   assert.strictEqual(install(dir, ["--dual", "--claude-only"]).status, 1);
 });
 
@@ -1061,7 +1051,7 @@ test("begin records a baseline, and a gate failing only with those errors doesn'
   assert.deepStrictEqual(status.phases["1"].preexisting, ["node gate.js"]);
 });
 
-test.each(["npm run test", "npm run-script test"])("baseline normalizes a failing %s check so verify reports it as preexisting", (cmd) => {
+for (const cmd of ["npm run test", "npm run-script test"]) test(`baseline normalizes a failing ${cmd} check so verify reports it as preexisting`, () => {
   const dir = gateRepo("");
   write(dir, "package.json", JSON.stringify({ name: "baseline-test", version: "1.0.0", scripts: { test: "node check.js" } }));
   write(dir, "check.js", `process.stdout.write(${JSON.stringify(oldError)}); process.exit(1);\n`);
@@ -1234,8 +1224,8 @@ test("single-phase handoff begins automatically, pauses on PASS and wait names n
   write(dir, "unrelated.txt", "user work\n");
   git(dir, "add", "--", "unrelated.txt");
   write(dir, ".codex/verify.json", JSON.stringify({ checks: [], baseline: false }));
-  const handed = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--phase", "1", "--print"]);
-  assert.strictEqual(handed.status, 5);
+  const handed = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--phase", "1"], fakeCodex({ threads: [liveThread(liveId, dir)] }).env);
+  assert.strictEqual(handed.status, 0, handed.stdout + handed.stderr);
   assert.strictEqual(JSON.parse(read(dir, ".codex/autopilot/handoff.json")).phase, "1");
   const since = new Date(Date.now() - 1000).toISOString();
   assert.strictEqual(autopilot(dir, ["phase", ".codex/plans/add-badge.md", "1"]).status, 0);
@@ -1256,9 +1246,10 @@ test("single-phase handoff begins automatically, pauses on PASS and wait names n
   assert.strictEqual(autopilot(dir, ["phase", ".codex/plans/add-badge.md", "2"]).status, 0);
   const state = JSON.parse(read(dir, ".codex/autopilot/status.json"));
   assert.strictEqual(lib.changedFiles(dir, state.phaseBase, lib.snapshot(dir)).length, 0);
-  const resumed = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--phase", "2", "--continue", "--print"]);
-  assert.strictEqual(resumed.status, 5);
-  assert.match(resumed.stdout, /section Single-phase handoff\. Resume only phase 2/);
+  const codex = fakeCodex({ threads: [liveThread(liveId, dir)] });
+  const resumed = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--phase", "2", "--continue"], codex.env);
+  assert.strictEqual(resumed.status, 0, resumed.stdout + resumed.stderr);
+  assert.match(fs.readFileSync(codex.argsFile, "utf8"), /section Single-phase handoff\. Resume only phase 2/);
 });
 
 
@@ -1366,21 +1357,15 @@ function editManifestMode(dir, mode) {
 
 // ---- headed or headless browser ----
 
-test("a ui: yes plan must say whether the audit browser is headless or headed", () => {
+test("the audit browser comes from the plan, then verify.json, then headless", () => {
   const withoutBrowser = goodPlan.replace("- Browser: headless\n", "");
   const dir = planRepo(withoutBrowser);
-  const problems = lib.planProblems(dir, "add-badge", withoutBrowser).join("\n");
-  assert.match(problems, /UI audit browser is headless or headed/);
-  const placeholder = goodPlan.replace("- Browser: headless", "- Browser: <headless | headed>");
-  assert.match(lib.planProblems(dir, "add-badge", placeholder).join("\n"), /UI audit browser/);
-  assert.deepStrictEqual(lib.planProblems(dir, "add-badge", goodPlan.replace("- Browser: headless", "- Browser: headed (I want to watch)")), []);
-  assert.strictEqual(lib.uiSettings(dir, goodPlan.replace("- Browser: headless", "- Browser: headed")).headed, true);
-  assert.strictEqual(lib.uiSettings(dir, goodPlan).headed, false);
-  // verify.json is only the fallback when the plan is silent.
-  write(dir, ".codex/verify.json", JSON.stringify({ ui: { headed: true } }));
-  assert.strictEqual(lib.uiSettings(dir, withoutBrowser).headed, true);
   assert.deepStrictEqual(lib.planProblems(dir, "add-badge", withoutBrowser), []);
-  assert.strictEqual(lib.uiSettings(dir, goodPlan).headed, false, "the plan wins over verify.json");
+  assert.strictEqual(lib.uiSettings(dir, withoutBrowser).browser, "headless");
+  assert.strictEqual(lib.uiSettings(dir, goodPlan.replace("- Browser: headless", "- Browser: headed")).browser, "headed");
+  write(dir, ".codex/verify.json", JSON.stringify({ ui: { headed: true } }));
+  assert.strictEqual(lib.uiSettings(dir, withoutBrowser).browser, "headed");
+  assert.strictEqual(lib.uiSettings(dir, goodPlan).browser, "headless", "the plan wins over verify.json");
 });
 
 // ---- per-task state, run owner and the gate-tamper guard ----
@@ -1496,7 +1481,44 @@ test("the alignment review treats any frontend change in a Codex phase as out of
   write(dir, "src/label.js", "exports.label = 'right';\n");
   const claude = fakeClaude();
   assert.strictEqual(step(dir, ["verify", "1"], claude.env).status, 0);
-  assert.match(claude.calls()[0].prompt, /ANY change to frontend files \(pages, components, views, styles,\s+templates\): those belong to Claude/);
+  assert.match(claude.calls()[0].prompt, /ANY change to frontend files \(pages, components, views, styles,\s+templates\) beyond type-only fixes[\s\S]*\*\*Contract:\*\*/);
+});
+
+test("a Codex phase may touch frontend files only when the phase lists them under Contract", () => {
+  const dir = gateRepo("");
+  assert.strictEqual(step(dir, ["begin"]).status, 0);
+  assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
+  write(dir, "src/label.js", "exports.label = 'right';\n");
+  write(dir, "src/components/Label.tsx", "export type Label = string;\n");
+  const claude = fakeClaude();
+  const blocked = step(dir, ["verify", "1"], claude.env);
+  assert.strictEqual(blocked.status, 2, blocked.stdout + blocked.stderr);
+  assert.match(blocked.stdout + blocked.stderr, /frontend ownership[\s\S]*src\/components\/Label\.tsx/);
+  assert.strictEqual(claude.calls().length, 0, "no alignment call on a failed gate");
+  write(dir, ".codex/plans/fix-label.md", gatePlan.replace("**Scope:** src/label.js", "**Scope:** src/label.js\n**Contract:** `src/components/Label.tsx`"));
+  assert.match(step(dir, ["begin"]).stdout, /Baseline kept/);
+  const allowed = step(dir, ["verify", "1"], claude.env);
+  assert.strictEqual(allowed.status, 0, allowed.stdout + allowed.stderr);
+});
+
+test("begin on the same task keeps its baseline, so edits made in between stay reviewed", () => {
+  const dir = gateRepo("");
+  assert.strictEqual(step(dir, ["begin"]).status, 0);
+  const first = JSON.parse(read(dir, ".codex/autopilot/status.json"));
+  write(dir, "src/label.js", "exports.label = 'between begins';\n");
+  const again = step(dir, ["begin"]);
+  assert.strictEqual(again.status, 0, again.stdout + again.stderr);
+  assert.match(again.stdout, /Baseline kept/);
+  const second = JSON.parse(read(dir, ".codex/autopilot/status.json"));
+  assert.strictEqual(second.startTree, first.startTree);
+  assert.ok(lib.changedFiles(dir, second.startTree, lib.snapshot(dir)).includes("src/label.js"));
+});
+
+test("API routes under pages/api are backend, other pages are frontend", () => {
+  assert.strictEqual(lib.frontendPattern.test("pages/api/users.ts"), false);
+  assert.strictEqual(lib.frontendPattern.test("src/pages/api/users.ts"), false);
+  assert.strictEqual(lib.frontendPattern.test("pages/index.ts"), true);
+  assert.strictEqual(lib.frontendPattern.test("src/Page.jsx"), true);
 });
 
 test("closing a ui: yes plan makes no headless Claude call and no browser step: Claude builds and audits the frontend", () => {
@@ -1531,7 +1553,7 @@ test("closing a ui: yes plan makes no headless Claude call and no browser step: 
 
 // ---- end to end: one whole task against the fake agents ----
 
-test.each(["normal", "high"])("end to end: %s risk alignment across two backend phases, leaving the frontend to Claude", (risk) => {
+for (const risk of ["normal", "high"]) test(`end to end: ${risk} risk alignment across two backend phases, leaving the frontend to Claude`, () => {
   const deferred = risk === "normal";
   const dir = gitRepo();
   write(dir, "app.txt", "tracked\n");
@@ -1645,17 +1667,23 @@ test("frontend edits require a fresh Playwright UI audit even when the plan says
   const runtime = fakeCloseTools(fakeClaude());
   const codex = fakeCodex({ execute: true });
   const env = { ...runtime.env, PATH: `${codex.env.PATH.split(path.delimiter)[0]}${path.delimiter}${runtime.env.PATH}` };
+  write(dir, "src/old.css", "p { color: red; }\n");
+  git(dir, "add", "--", "src/old.css");
+  git(dir, "commit", "-qm", "existing style");
   completion(dir, { hook_event_name: "SessionStart" });
   assert.strictEqual(step(dir, ["handoff", "--phase", "1"], env).status, 0);
   write(dir, "src/Page.jsx", "export default () => <p>Label</p>;\n");
   write(dir, ".codex/verify/fix-label/final-qa.md", "QA: PASS\n");
   assert.match(step(dir, ["audit"], env).stderr, /Frontend files changed \(src\/Page\.jsx\)/);
   write(dir, ".codex/verify/fix-label/final-ui-audit.md", "UI AUDIT: PASS\n");
-  const later = new Date(Date.now() + 60000);
-  fs.utimesSync(path.join(dir, "src/Page.jsx"), later, later);
-  assert.match(step(dir, ["audit"], env).stderr, /UI changed after the last UI audit/);
-  const newest = new Date(Date.now() + 120000);
-  fs.utimesSync(path.join(dir, ".codex/verify/fix-label/final-ui-audit.md"), newest, newest);
+  assert.strictEqual(step(dir, ["attest", "ui"], env).status, 0);
+  write(dir, "src/Page.jsx", "export default () => <p>Label 2</p>;\n");
+  assert.match(step(dir, ["audit"], env).stderr, /UI changed after the UI audit \(src\/Page\.jsx\)/);
+  assert.strictEqual(step(dir, ["attest", "ui"], env).status, 0);
+  fs.rmSync(path.join(dir, "src/old.css"));
+  assert.match(step(dir, ["audit"], env).stderr, /UI changed after the UI audit \(src\/old\.css\)/, "a deleted frontend file is a UI change");
+  assert.strictEqual(step(dir, ["attest", "ui"], env).status, 0);
+  assert.strictEqual(step(dir, ["attest", "qa"], env).status, 0);
   const result = step(dir, ["audit"], env);
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
 });

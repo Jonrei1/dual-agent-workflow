@@ -5,9 +5,8 @@ paths:
 
 # Frontend: no AI slop
 
-Applies to every page, component and style Claude writes or changes. It overrides the style
-suggestions of taste-skill and ui-ux-pro-max: use those for direction and lookups, never as a
-reason to ship a pattern below. Source: https://www.paralect.com/blog/signs-of-ai-slop-in-design
+Applies to every page, component and style Claude writes or changes. It wins over any design
+skill's suggestion. Source: https://www.paralect.com/blog/signs-of-ai-slop-in-design
 
 ## Before building a component
 1. Reuse the project's components, tokens, fonts, icons and spacing. Read neighbouring screens first.
@@ -38,5 +37,5 @@ tokens call for it, and record the reason in the UI audit. Fake facts, controls 
 work and inaccessible UI are never exceptions.
 
 ## Done means
-The rendered page was inspected at 375, 768 and 1440 px widths, after the last edit, and no
-item above remains without a recorded exception.
+The rendered page was inspected at the plan's viewports (375 and 1280 px wide without a plan),
+after the last edit, and no item above remains without a recorded exception.

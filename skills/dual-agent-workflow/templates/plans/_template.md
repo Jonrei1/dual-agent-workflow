@@ -14,7 +14,7 @@ ui: no                  # yes | no (yes: the phases build the frontend, then Cod
 
 <!-- only:dual -->
 Frontend-only tasks: remove all Phase sections; keep Frontend (Claude), acceptance and UI audit.
-Before edits run begin. After all work run autopilot.js audit; fix findings and repeat until PASS.
+Before edits run begin. After all work run attest and autopilot.js audit; fix findings and repeat until PASS.
 <!-- /only -->
 
 ## Goal
@@ -49,7 +49,7 @@ these checks, at each viewport.
 - Start: `<app start command, e.g. npm run dev>`
 - URL: <http://localhost:3000/page>
 - Viewports: 375, 1280
-- Browser: <headless | headed>   (ask the user: headed opens a visible window to watch the audit)
+- Browser: headless   (optional; headed opens a visible window. Default: verify.json ui.headed, else headless)
 - Checks:
   - <what the user must see or be able to do, per state>
 
@@ -68,6 +68,9 @@ Keep it small: the fewest phases that keep each diff reviewable (one is fine).
 
 ## Phase 1: <title>
 **Scope:** <files and interfaces this phase may change>
+<!-- only:dual -->
+**Contract:** <optional: backticked shared types, DTOs or frontend call sites this phase may change for type-only fixes>
+<!-- /only -->
 **Steps:**
 1. ...
 **Covers:** A1

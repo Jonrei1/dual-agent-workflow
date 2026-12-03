@@ -1,8 +1,9 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 "use strict";
 
-// Explicit verification runner: --run requires --plan and --phase. All its state and reports
-// live in .codex/verify/<task>/, so tasks (and developers' worktrees) never overwrite each other.
+// Explicit verification runner: --run requires --base, --plan and --phase (autopilot verify
+// passes them). All its state and reports live in .codex/verify/<task>/, so tasks (and
+// developers' worktrees) never overwrite each other.
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -20,7 +21,6 @@ const statePath = path.join(stateDir, "state.json");
 const logPath = path.join(stateDir, "last.log");
 const alignmentPath = path.join(stateDir, "alignment.md");
 const diffPath = path.join(stateDir, "phase.diff");
-const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 const alignmentDefaults = { model: "sonnet", effort: "medium", riskModel: "opus", riskPaths: [] };
 // A Codex-only project has no Claude: its review runs as a read-only `codex exec` instead.
@@ -34,21 +34,8 @@ function readText(name) {
   }
 }
 
-function readJson(name) {
-  try {
-    return JSON.parse(readText(name));
-  } catch {
-    return null;
-  }
-}
-
-function detectChecks() {
-  return lib.detectChecks(repoRoot);
-}
-
 function alignmentConfig() {
-  const override = readJson(path.join(".codex", "verify.json"));
-  const config = { ...alignmentDefaults, ...((override && override.alignment) || {}) };
+  const config = { ...alignmentDefaults, ...(lib.verifyConfig(repoRoot).alignment || {}) };
   config.riskPaths = Array.isArray(config.riskPaths) ? config.riskPaths : [];
   return config;
 }
@@ -77,20 +64,8 @@ function globToRegExp(glob) {
   return new RegExp(`^${source}$`);
 }
 
-function readFile(file) {
-  try {
-    return fs.readFileSync(file, "utf8").trim();
-  } catch {
-    return "";
-  }
-}
-
 function readState() {
-  try {
-    return JSON.parse(readFile(statePath)) || {};
-  } catch {
-    return {};
-  }
+  return lib.readJsonFile(statePath) || {};
 }
 
 function writeState(state) {
@@ -102,28 +77,11 @@ function planInfo(rel, phase) {
   return { rel, phase, text, meta: lib.frontmatter(text) };
 }
 
-function activePlan() {
-  return flagValue("--plan") ? planInfo(flagValue("--plan"), flagValue("--phase")) : null;
-}
-
-// Where the change under review starts: --base, else the last verified snapshot while
-// HEAD hasn't moved since, else HEAD's tree (a user commit accepts what it contains).
-function resolveBase(state, head) {
-  const override = flagValue("--base");
-  if (override && lib.treeExists(repoRoot, override)) return { tree: override, from: "autopilot phase start" };
-  if (state.verifiedTree && state.verifiedHead === head && lib.treeExists(repoRoot, state.verifiedTree)) {
-    return { tree: state.verifiedTree, from: "last verified snapshot" };
-  }
-  return { tree: lib.headTree(repoRoot) || emptyTree, from: head ? "HEAD" : "empty repo" };
-}
-
 function context() {
-  const head = lib.gitOut(repoRoot, ["rev-parse", "--verify", "--quiet", "HEAD"]);
-  const state = readState();
-  const base = resolveBase(state, head);
+  const base = flagValue("--base");
   const current = lib.snapshot(repoRoot);
-  const files = lib.changedFiles(repoRoot, base.tree, current);
-  const plan = activePlan();
+  const files = lib.changedFiles(repoRoot, base, current);
+  const plan = planInfo(flagValue("--plan"), flagValue("--phase"));
   const config = alignmentConfig();
   let risk = "";
   if (plan && plan.meta.risk === "high") {
@@ -138,7 +96,7 @@ function context() {
       }
     }
   }
-  return { head, state, base, current, files, plan, config, risk };
+  return { base, current, files, plan, config, risk };
 }
 
 const alignmentTools = ["Read", "Grep", "Glob", "Bash(git diff:*)", "Bash(git status:*)", "Bash(git show:*)"];
@@ -163,7 +121,8 @@ developer and QA engineer who prefers the smallest change that solves the task:
   broken logic, unsafe input handling, lost data, an untested risky path. Only real defects.
 - OUT OF SCOPE also covers a new dependency, config option or abstraction the phase's Steps
   didn't call for${codexOnly ? "." : `, and ANY change to frontend files (pages, components, views, styles,
-  templates): those belong to Claude, never to a Codex phase.`}
+  templates) beyond type-only fixes to files the phase lists under **Contract:**: the frontend
+  belongs to Claude, never to a Codex phase.`}
 - COULD BE CUT: code that duplicates something existing or serves no listed step. Report only.
 - Style, naming and taste are not findings. Return the structured fields requested.
 The gates and project checks already ran; do not run checks or browser audits.
@@ -185,7 +144,7 @@ async function runVerification() {
   const ctx = context();
   const taskDir = stateDir;
   const tag = `phase-${ctx.plan.phase}`;
-  const diff = lib.diffText(repoRoot, ctx.base.tree, ctx.current) || "(no changes outside workflow paths)\n";
+  const diff = lib.diffText(repoRoot, ctx.base, ctx.current) || "(no changes outside workflow paths)\n";
   fs.writeFileSync(diffPath, diff);
   fs.copyFileSync(diffPath, path.join(taskDir, `${tag}.diff`));
   const model = codexOnly ? "codex exec" : ctx.risk ? ctx.config.riskModel : ctx.config.model;
@@ -194,8 +153,7 @@ async function runVerification() {
   const result = codexOnly
     ? lib.runCodexJson(repoRoot, { prompt, schema: alignmentSchema, dir: stateDir, name: "alignment", timeout: 30 * 60 * 1000 })
     : await lib.runClaudeAsync(repoRoot, {
-      name: "alignment", task, prompt,
-      model, effort: ctx.config.effort, allowed: alignmentTools, denied: alignmentDenied,
+      prompt, model, effort: ctx.config.effort, allowed: alignmentTools, denied: alignmentDenied,
       jsonSchema: alignmentSchema, maxTurns: 20, timeout: 30 * 60 * 1000,
     });
   const started = !result.error && result.status === 0;
@@ -211,7 +169,6 @@ async function runVerification() {
   fs.writeFileSync(alignmentPath, header);
   fs.copyFileSync(alignmentPath, path.join(taskDir, `${tag}.alignment.md`));
   writeState({
-    verifiedTree: verdict === "PASS" ? ctx.current : ctx.base.tree, verifiedHead: ctx.head,
     lastVerdict: verdict, lastAlignment: alignment, lastChecks: "pass",
     lastReports: path.relative(repoRoot, taskDir).split(path.sep).join("/")
   });
@@ -221,13 +178,13 @@ async function runVerification() {
 function planLabel(ctx) { return ctx.plan ? `${ctx.plan.rel} (phase ${ctx.plan.phase})` : "(none)"; }
 
 if (process.argv.includes("--print-checks")) {
-  const checks = detectChecks();
+  const checks = lib.detectChecks(repoRoot);
   console.log(checks.length ? checks.join("\n") : "(no checks detected; add .codex/verify.json)");
   const config = alignmentConfig();
   console.log(codexOnly ? "Alignment: codex exec (read-only), once per task on the last phase" : `Alignment: ${config.model}/${config.effort}, risk model ${config.riskModel}`);
 } else if (process.argv.includes("--run")) {
-  if (!flagValue("--plan") || !flagValue("--phase")) {
-    console.error("--run requires --plan and --phase");
+  if (!flagValue("--plan") || !flagValue("--phase") || !lib.treeExists(repoRoot, flagValue("--base"))) {
+    console.error("--run requires --base <tree>, --plan and --phase");
     process.exit(1);
   }
   runVerification().catch((error) => {
@@ -237,6 +194,6 @@ if (process.argv.includes("--print-checks")) {
     process.exitCode = 1;
   });
 } else {
-  console.error("usage: claude-verify.js --run --plan PLAN --phase N | --print-checks");
+  console.error("usage: claude-verify.js --run --base TREE --plan PLAN --phase N | --print-checks");
   process.exitCode = 1;
 }

@@ -19,7 +19,8 @@ function main() {
   const status = lib.readJsonFile(statusFile);
   if (!status && fs.existsSync(statusFile)) throw new Error("Task status could not be read. Retry after the status file is readable.");
   // Close ends backend execution, so final QA and audit may still be pending in a done run.
-  if (!["running", "paused", "stuck", "failed", "done"].includes(status?.state)) return {};
+  // `autopilot.js finish` archives the status, after which commits need only approval.
+  if (!lib.runStates.includes(status?.state)) return {};
   if (!lib.planPattern.test(status.plan) || status.slug !== path.basename(status.plan, ".md")) throw new Error("Task status has an invalid plan.");
 
   const planArg = `'${status.plan.replace(/'/g, event.tool_name === "PowerShell" ? "''" : "'\\''")}'`;

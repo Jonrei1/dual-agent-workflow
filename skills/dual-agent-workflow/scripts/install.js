@@ -80,12 +80,8 @@ const CODEX_RULES = ".codex/workflow/CODEX.md";
 const CLAUDE_OWNED = ["claude/commands/execute-ui-plan.md", "claude/rules/frontend-ai-slop.md"];
 // Files the user may customize: created when missing, refreshed only while still unmodified.
 const MANAGED = [["plans/_template.md", ".codex/plans/_template.md"]];
-// Files an earlier version installed and this one dropped. An unedited copy (its hash matches
-// what a plugin version wrote) is removed; an edited one is kept and reported.
-const RETIRED = [
-  { file: ".claude/skills/caveman/SKILL.md", sha: "9a91f3b38aa3ee25df2615d7d8cb4ddc1c2622c7d09ab450ec27e5bd9785ff61" },
-  { file: ".agents/skills/caveman/SKILL.md", sha: "9a91f3b38aa3ee25df2615d7d8cb4ddc1c2622c7d09ab450ec27e5bd9785ff61" },
-];
+// Projects set up before this version must run setup again; sync doesn't migrate them.
+const SUPPORT_FLOOR = "4.0.0";
 // The end of the CLAUDE.local.md section the workflow owns; notes below it are never touched.
 const SECTION_END = "<!-- dual-agent-workflow:end -->";
 const results = [];
@@ -367,12 +363,6 @@ function copyManaged(root, source, to, previous) {
   if (current === null) return write(path.join(root, to), source, to, "created");
   if (current === source) return record(to, true, "up to date");
   if (previous[to] && previous[to] === sha(current)) return write(path.join(root, to), source, to, "updated to the plugin's version");
-  if (!previous[to]) {
-    // Installed before the manifest tracked it (v2): keep a copy of the old file, then update.
-    const backup = to.replace(/\.md$/, ".previous.md");
-    if (readText(path.join(root, backup)) === null) write(path.join(root, backup), current, backup, "copy of your previous version");
-    return write(path.join(root, to), source, to, "updated to the plugin's version");
-  }
   record(to, true, "customized, kept");
 }
 
@@ -393,18 +383,9 @@ function removeStale(root, previous, current) {
 function sectionRange(text, heading) {
   const match = new RegExp(`^${heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "m").exec(text);
   if (!match) return null;
-  // A section written by v4 or later ends at its end marker, so notes below it survive.
+  // The section ends at its end marker, so notes below it survive.
   const marker = text.indexOf(SECTION_END, match.index);
-  if (marker !== -1) return { start: match.index, end: marker + SECTION_END.length };
-  // Older sections end at the next level-2 heading outside a fenced code block.
-  let offset = match.index + match[0].length;
-  let fenced = false;
-  for (const line of text.slice(offset).split("\n")) {
-    if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
-    else if (!fenced && /^## /.test(line)) return { start: match.index, end: offset };
-    offset += line.length + 1;
-  }
-  return { start: match.index, end: text.length };
+  return { start: match.index, end: marker === -1 ? -1 : marker + SECTION_END.length };
 }
 
 // Appends the template's section, or replaces an existing, different one: it belongs to the
@@ -416,6 +397,7 @@ function mergeSection(root, file, section, heading) {
   if (text === null) return write(target, body, file, `created with the ${heading} section`);
   const range = sectionRange(text, heading);
   if (!range) return write(target, `${text.trimEnd()}\n\n${body}`, file, `appended the ${heading} section`);
+  if (range.end === -1) return record(file, false, `its ${heading} section has no ${SECTION_END} line; delete the section, then run setup again`);
   const lf = (value) => value.replace(/\r\n/g, "\n").trim();
   if (lf(text.slice(range.start, range.end)) === lf(section)) return record(file, true, `${heading} is up to date`);
   const rest = text.slice(range.end).replace(/^\s+/, "");
@@ -424,8 +406,7 @@ function mergeSection(root, file, section, heading) {
 }
 
 // Merges the template hook groups into a Codex hooks file. Groups whose commands are already
-// present are skipped, and the old workflow Stop hook (claude-verify.js) is removed. `events`
-// limits which template events are merged. With `owned` (the project's own file), hooks the
+// present are skipped. `events` limits which template events are merged. With `owned` (the project's own file), hooks the
 // workflow added that no longer apply are removed too: graphify hook-guard entries (Codex
 // rejects the context they print; graph guidance reaches Codex through CODEX.md instead), and
 // template hooks of events not merged (the Codex-only SessionStart hook after a mode switch).
@@ -442,16 +423,13 @@ function mergeHooks(file, step, { events, owned } = {}) {
   }
   config.hooks = config.hooks || {};
   const dropped = owned ? Object.entries(wanted.hooks).filter(([event]) => events && !events.includes(event)).flatMap(([, groups]) => groups.flatMap(hookCommands)) : [];
-  let legacy = 0;
   let repaired = 0;
   for (const [event, groups] of Object.entries(config.hooks)) {
     if (!Array.isArray(groups)) continue;
     config.hooks[event] = groups.map((group) => {
       const hooks = (group.hooks || []).filter((hook) => {
         const commands = [hook.command, hook.commandWindows].filter((command) => typeof command === "string");
-        const stop = commands.some((command) => command.includes("claude-verify.js"));
-        const old = stop || (owned && commands.some((command) => graphifyGuard.test(command) || dropped.includes(command)));
-        if (stop) legacy++;
+        const old = owned && commands.some((command) => graphifyGuard.test(command) || dropped.includes(command));
         if (old) repaired++;
         return !old;
       });
@@ -471,28 +449,18 @@ function mergeHooks(file, step, { events, owned } = {}) {
     }
   }
   if (!added && !repaired) return record(step, true, "hooks up to date");
-  // A tracked hooks file is only pointed out, never edited, like old sections in CLAUDE.md.
+  // A tracked hooks file is never edited.
   const rel = projectRel(file);
-  if (rel && isTracked(projectDir, rel)) {
-    if (legacy) record(`${step} (old workflow)`, null, "still has the previous version's Stop hook (claude-verify.js), which does nothing now; it's tracked, so remove it together with your team when convenient");
-    return;
-  }
+  if (rel && isTracked(projectDir, rel)) return;
   write(file, JSON.stringify(config, null, 2) + "\n", step, `added ${added} hook group(s), updated ${repaired} hook(s); trust them again in Codex (/hooks)`);
 }
 
-function codexHome() {
-  return process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
-}
-
-// The project's .codex/hooks.json when it's ours to change; a tracked one is only checked
-// (old Stop hook) and never edited. An existing user-level ~/.codex/hooks.json loses the old
-// Stop hook, if any. Only a Codex-only project gets the SessionStart hook that points Codex at
-// its rules (with Claude, the handoff message does); an existing project file just loses the
-// hooks earlier versions added.
+// The project's .codex/hooks.json when it's ours to change; a tracked one is never edited.
+// Only a Codex-only project gets the SessionStart hook that points Codex at its rules (with
+// Claude, the handoff message does); an existing project file just loses the hooks earlier
+// versions added.
 function mergeProjectHooks(root, mode) {
   const rel = ".codex/hooks.json";
-  const userFile = path.join(codexHome(), "hooks.json");
-  if (fs.existsSync(userFile)) mergeHooks(userFile, "~/.codex/hooks.json", { events: [] });
   const file = path.join(root, rel);
   const tracked = isTracked(root, rel);
   if (mode === "codex" && !tracked) return mergeHooks(file, rel, { owned: true });
@@ -634,53 +602,12 @@ function updateExclude(root) {
   appendBlock(path.resolve(root, rel), ".git/info/exclude", "Claude + Codex workflow (local only)", localPaths(root));
 }
 
-// Earlier versions could write workflow sections into tracked files (the removed --shared
-// layout). Those are only pointed out, never edited.
-function migrateOldLayout(root) {
-  const old = [
-    ["CLAUDE.md", "## Workflow", "autopilot.js"],
-    ["AGENTS.md", "## Codex execution", "autopilot.js"],
-    [".gitignore", "# Claude + Codex workflow", "plans/*"],
-  ];
-  for (const [file, heading, marker] of old) {
-    const text = readText(path.join(root, file));
-    if (text && text.includes(heading) && text.includes(marker)) {
-      record(`${file} (old workflow)`, null, `still has the previous version's "${heading}" block; the rules now live in local files, so remove it together with your team when convenient`);
-    }
-  }
-}
-
 // The manifest written by an earlier run. A committed one isn't trusted (anyone could have
 // written it), so it is treated as missing.
 function readManifest(root) {
   if (isTracked(root, MANIFEST)) return null;
   const manifest = readJson(path.join(root, MANIFEST));
   return manifest && typeof manifest === "object" && !Array.isArray(manifest) ? manifest : null;
-}
-
-function setupIntegrations(graphify) {
-  if (flag("--skip-graphify")) record("graphify install", null, "skipped (--skip-graphify)");
-  else if (!graphify && !dryRun) record("graphify install", false, "graphify isn't installed; re-run after installing it");
-  else record("graphify project install", null, "skipped: it edits shared CLAUDE.md/AGENTS.md. The graphify rules are in the local workflow rules, and Claude's guard hooks in .claude/settings.local.json");
-}
-
-// Deletes files earlier versions installed and this one dropped, when they're still unedited.
-function removeRetired(root, previous) {
-  for (const { file, sha: shipped } of RETIRED) {
-    const current = readText(path.join(root, file));
-    if (current === null) continue;
-    const hash = sha(current.replace(/\r\n/g, "\n"));
-    if (hash !== shipped && hash !== previous.managed?.[file]) {
-      record(file, null, "no longer part of the workflow and edited, so left in place; delete it if you don't use it");
-      continue;
-    }
-    remove(root, file);
-    try {
-      fs.rmdirSync(path.dirname(path.join(root, file)));
-    } catch {
-      // not empty, or already gone
-    }
-  }
 }
 
 function setupProject(root, graphify, mode) {
@@ -707,7 +634,6 @@ function setupProject(root, graphify, mode) {
     writeOwned(root, `# ${title}\n\n${render("AGENTS.codex.md")}`, CODEX_RULES);
   }
   removeStale(root, previous, ownedPaths);
-  removeRetired(root, previous);
   const managed = {};
   for (const [from, to] of MANAGED) {
     const source = render(from);
@@ -717,7 +643,6 @@ function setupProject(root, graphify, mode) {
     if (text !== null && text === source) managed[to] = sha(text);
     else if (previous.managed?.[to]) managed[to] = previous.managed[to];
   }
-  if (!sync) migrateOldLayout(root);
 
   // A Codex-only project has no Claude: its CLAUDE.local.md and settings are left as they are.
   if (mode !== "codex") {
@@ -726,9 +651,6 @@ function setupProject(root, graphify, mode) {
   }
   mergeProjectHooks(root, mode);
   updateExclude(root);
-
-  // Sync is files only: graphify is left as it is.
-  if (!sync) setupIntegrations(graphify);
 
   if (!dryRun) {
     const complete = results.every((r) => r.ok !== false);
@@ -789,20 +711,13 @@ function syncProject() {
     // manifest says the workflow is in use, so set this one up the same way.
     const main = mainWorktree(root);
     const mainManifest = main ? readManifest(main) : null;
-    if (mainManifest && mainManifest.shared !== true) {
-      setupProject(root, "", projectMode(root, mainManifest));
-      return;
-    }
-    if (readText(path.join(root, ".codex", "autopilot.js")) !== null) {
-      notices.push("this project's workflow files predate automatic updates. Run /dual-agent-workflow:setup --project-only once to upgrade them.");
-    }
+    if (mainManifest) setupProject(root, "", projectMode(root, mainManifest));
     return;
   }
   // The project was set up by a newer plugin; don't take it back.
   if (typeof manifest.version === "string" && compareVersions(manifest.version, pluginVersion) > 0) return;
-  // The removed --shared layout lives in tracked files, which sync never writes.
-  if (manifest.shared === true) {
-    notices.push("this project used the shared layout, which is no longer supported. Run /dual-agent-workflow:setup --project-only to move it to local files; it will point out the old sections in tracked files for your team to remove.");
+  if (typeof manifest.version === "string" && compareVersions(manifest.version, SUPPORT_FLOOR) < 0) {
+    notices.push(`this project's workflow predates v${SUPPORT_FLOOR}, which sync can't upgrade. Run /dual-agent-workflow:setup --project-only once.`);
     return;
   }
   setupProject(root, "", projectMode(root, manifest));
