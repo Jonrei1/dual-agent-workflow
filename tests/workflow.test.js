@@ -412,7 +412,7 @@ test("gates must be runnable: unknown programs are reported", () => {
 
 // A thread as the Codex app-server's thread/read returns it.
 function liveThread(id, cwd, extra = {}) {
-  return { id, cwd, source: "vscode", status: { type: "idle" }, threadSource: "user", ephemeral: false, parentThreadId: null, createdAt: 1000, updatedAt: 1000, ...extra };
+  return { id, cwd, path: path.join(cwd, `${id}.jsonl`), source: "vscode", status: { type: "idle" }, threadSource: "user", ephemeral: false, parentThreadId: null, createdAt: 1000, updatedAt: 1000, ...extra };
 }
 
 test("pickCodexSession picks the newest of the user's own sessions in the repo", () => {
@@ -424,6 +424,9 @@ test("pickCodexSession picks the newest of the user's own sessions in the repo",
     liveThread("headless", repo, { source: "exec", updatedAt: 9000 }),
     liveThread("subagent", repo, { parentThreadId: "new-match", updatedAt: 9000 }),
     liveThread("title", repo, { ephemeral: true, threadSource: "thread_title", updatedAt: 9000 }),
+    liveThread("missing-rollout", repo, { source: "cli", path: null, updatedAt: 9000 }),
+    liveThread("broken", repo, { source: "cli", status: { type: "systemError" }, updatedAt: 9000 }),
+    liveThread("background", repo, { source: "appServer", updatedAt: 9000 }),
   ];
   const { session } = lib.pickCodexSession(threads, repo);
   assert.strictEqual(session.id, "new-match");
@@ -497,6 +500,67 @@ test("handoff sends the plan to the Codex session open in the repo, and names it
   assert.strictEqual(handoff.via, "codex queue");
   assert.strictEqual(handoff.thread, liveId);
   assert.strictEqual(handoff.source, "vscode");
+});
+
+test("handoff skips a newer session whose loaded thread cannot be read", () => {
+  const dir = workflowRepo();
+  const hidden = "hidden-unreadable-thread";
+  const codex = fakeCodex({ threads: [liveThread(liveId, dir), liveThread(hidden, dir, { source: "cli", updatedAt: 5000 })] });
+  const preload = path.join(path.dirname(codex.argsFile), "unreadable.cjs");
+  fs.writeFileSync(preload, `if (process.argv.includes("proxy")) {
+  const lib = require(${JSON.stringify(path.join(skill, "templates", "codex", "hooks", "workflow-lib.js"))});
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk, ...args) => {
+    if (Buffer.isBuffer(chunk)) {
+      const frame = lib.decodeFrames(chunk).frames[0];
+      const response = frame && JSON.parse(frame.text);
+      if (response?.result?.thread?.id === ${JSON.stringify(hidden)}) {
+        chunk = lib.encodeFrame(JSON.stringify({ id: response.id, error: { code: -32600, message: "rollout unreadable" } }), { mask: false });
+      }
+    }
+    return write(chunk, ...args);
+  };
+}
+`);
+  const result = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--phase", "1"], {
+    ...codex.env, NODE_OPTIONS: `--require "${preload.replace(/\\/g, "/")}"`,
+  });
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  assert.match(read(dir, ".codex/autopilot/handoff.json"), new RegExp(liveId));
+  assert.match(fs.readFileSync(codex.argsFile, "utf8"), new RegExp(`queue --thread ${liveId}`));
+});
+
+test("handoff keeps its previous loaded session ahead of the configured or newest session", () => {
+  const dir = workflowRepo();
+  const configured = "22222222-2222-4222-8222-222222222222";
+  const newest = liveThread("newest-visible", dir, { source: "cli", updatedAt: 5000 });
+  const threads = [liveThread(liveId, dir), liveThread(configured, dir), newest];
+  const codex = fakeCodex({ threads });
+  write(dir, ".codex/verify.json", JSON.stringify({ handoff: { thread: configured } }));
+  const args = ["handoff", ".codex/plans/add-badge.md", "--phase"];
+  assert.strictEqual(autopilot(dir, [...args, "1", "--thread", liveId], codex.env).status, 0);
+  const sticky = autopilot(dir, [...args, "2"], codex.env);
+  assert.strictEqual(sticky.status, 0, sticky.stdout + sticky.stderr);
+  assert.match(fs.readFileSync(codex.argsFile, "utf8"), new RegExp(`queue --thread ${liveId}`));
+
+  threads[0].status = { type: "systemError" };
+  fs.writeFileSync(codex.threadsFile, JSON.stringify(threads));
+  const fallback = autopilot(dir, [...args, "2"], codex.env);
+  assert.strictEqual(fallback.status, 0, fallback.stdout + fallback.stderr);
+  assert.match(fs.readFileSync(codex.argsFile, "utf8"), new RegExp(`queue --thread ${configured}`));
+});
+
+test("handoff recovers an execution lock owned by a dead process", async () => {
+  const dir = workflowRepo();
+  const owner = spawn(process.execPath, ["-e", ""]);
+  await new Promise((resolve, reject) => { owner.once("close", resolve); owner.once("error", reject); });
+  const lock = ".codex/autopilot/execution.lock";
+  write(dir, `${lock}/execution-owner-dead.json`, JSON.stringify({ pid: owner.pid, plan: ".codex/plans/old.md", command: "handoff" }));
+  const codex = fakeCodex({ threads: [liveThread(liveId, dir)] });
+  const result = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--phase", "1"], codex.env);
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Recovered the execution lock/);
+  assert.ok(!fs.existsSync(path.join(dir, lock)));
 });
 
 test("handoff with no open session starts Codex headlessly and cannot pass failed alignment", () => {
@@ -1035,7 +1099,7 @@ test("audit retry recovers an interrupted lock takeover and keeps live owners", 
   assert.match(step(dir, ["audit", "--retry"], codex.env).stderr, /already active/);
   assert.deepStrictEqual(JSON.parse(read(dir, ownerFile)), lock);
   write(dir, ownerFile, JSON.stringify({ ...lock, pid: stopped.pid }));
-  const recoveredOwner = step(dir, ["audit", "--retry"], codex.env);
+  const recoveredOwner = step(dir, ["audit"], codex.env);
   assert.strictEqual(recoveredOwner.status, 0, recoveredOwner.stdout + recoveredOwner.stderr);
   assert.match(recoveredOwner.stdout, /Recovered the execution lock/);
 
@@ -1259,6 +1323,65 @@ test("wait reports a system error before a queued turn starts", () => {
   assert.match(result.stdout, /Codex reported a system error/);
 });
 
+for (const action of ["stop", "interrupt"]) test(`${action} stops a running check and clears the verifier`, async () => {
+  const dir = gateRepo("");
+  const root = ".codex/autopilot";
+  const marks = `${root}/check-heartbeat.txt`;
+  write(dir, ".codex/verify.json", JSON.stringify({ checks: [], baseline: false }));
+  write(dir, "gate.js", `const fs = require("node:fs");
+const pulse = () => fs.appendFileSync(${JSON.stringify(marks)}, "x");
+pulse();
+setInterval(pulse, 25);
+setTimeout(() => process.exit(1), 15000);
+`);
+  assert.strictEqual(step(dir, ["begin"]).status, 0);
+  assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
+  const plan = ".codex/plans/fix-label.md";
+  const at = new Date(Date.now() - 1000).toISOString();
+  write(dir, `${root}/handoff.json`, JSON.stringify({ slug: "fix-label", plan, via: "codex queue", thread: liveId, at }));
+  const worker = spawn(process.execPath, [".codex/autopilot.js", "verify", plan, "1"], { cwd: dir, stdio: "ignore" });
+  const finished = new Promise((resolve, reject) => { worker.once("close", resolve); worker.once("error", reject); });
+  try {
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(path.join(dir, marks))) {
+      assert.ok(Date.now() < deadline, "the check must start before it can be stopped");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.strictEqual(JSON.parse(read(dir, `${root}/status.json`)).verifyPid, worker.pid);
+    let result;
+    if (action === "stop") {
+      result = step(dir, ["stop", "--reason", "operator stopped the check"]);
+    } else {
+      const codex = fakeCodex({ threads: [liveThread(liveId, dir, { status: { type: "active", activeFlags: ["waitingOnApproval"] } })] });
+      const env = { ...process.env, ...codex.env, ...fastWait, CCW_WAIT_GRACE_MS: "600000", CCW_WAIT_CHECK_MS: "600000" };
+      const waiter = spawn(process.execPath, [".codex/autopilot.js", "wait", plan, "--timeout", "4"], { cwd: dir, env });
+      let stdout = "";
+      const observed = new Promise((resolve) => waiter.stdout.on("data", (chunk) => {
+        stdout += chunk;
+        if (stdout.includes("waiting for your approval")) resolve(true);
+      }));
+      waiter.stderr.on("data", (chunk) => { stdout += chunk; });
+      const waited = new Promise((resolve, reject) => { waiter.once("close", resolve); waiter.once("error", reject); });
+      assert.strictEqual(await Promise.race([observed, waited]), true, stdout);
+      fs.writeFileSync(codex.threadsFile, JSON.stringify([liveThread(liveId, dir, { turns: [{ status: "interrupted", completedAt: Math.floor(Date.now() / 1000) }] })]));
+      result = { status: await waited, stdout, stderr: "" };
+    }
+    assert.strictEqual(result.status, 4, result.stdout + result.stderr);
+    const status = JSON.parse(read(dir, `${root}/status.json`));
+    assert.strictEqual(status.state, "stuck");
+    assert.match(status.reason, action === "stop" ? /operator stopped the check/ : /interrupted in Codex \(last step: implement, phase 1\)/);
+    assert.strictEqual(status.verifyPid, undefined);
+    assert.strictEqual(status.heartbeat, undefined);
+    await finished;
+    const last = read(dir, marks);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.strictEqual(read(dir, marks), last, "the check process stopped emitting heartbeats");
+    for (const lock of ["execution.lock", "verify-claim.lock"]) assert.ok(!fs.existsSync(path.join(dir, root, lock)), lock);
+  } finally {
+    if (worker.exitCode === null && worker.signalCode === null) step(dir, ["stop", "--reason", "clean up the test verifier"]);
+  }
+});
+
 test("wait notices Codex stopped without finishing and passes on its last message", () => {
   const dir = runningRepo(liveId);
   const lastMessage = "Execution stopped at the TypeScript gate: master-product-export.service.ts is missing exceljs.";
@@ -1285,7 +1408,10 @@ test("wait keeps waiting while Codex is working", () => {
   const handoffFile = ".codex/autopilot/handoff.json";
   const handoff = JSON.parse(read(dir, handoffFile));
   write(dir, handoffFile, JSON.stringify({ ...handoff, at: JSON.parse(status).updated }));
-  const codex = fakeCodex({ threads: [liveThread(liveId, dir, { status: { type: "active", activeFlags: ["waitingOnApproval"] } })] });
+  const codex = fakeCodex({ threads: [liveThread(liveId, dir, {
+    status: { type: "active", activeFlags: ["waitingOnApproval"] },
+    turns: [{ status: "interrupted", completedAt: Math.floor(Date.now() / 1000) - 60 }],
+  })] });
   const result = step(dir, ["wait", "--timeout", "2"], { ...codex.env, ...fastWait, CCW_WAIT_START_MS: "1" });
   assert.strictEqual(result.status, 6, result.stdout + result.stderr);
   assert.match(result.stdout, /Codex is waiting for your approval in its panel/);
@@ -1382,6 +1508,7 @@ const timer = setInterval(() => {
   const dead = spawn(process.execPath, ["-e", ""]);
   await new Promise((resolve) => dead.once("close", resolve));
   write(dir, statusFile, JSON.stringify({ ...JSON.parse(read(dir, statusFile)), verifyPid: dead.pid, heartbeat: new Date().toISOString() }));
+  write(dir, `${root}/verify-claim.lock/execution-owner-dead.json`, JSON.stringify({ pid: dead.pid, command: "verify-claim" }));
   write(dir, count, "");
 
   const claude = fakeClaude();
@@ -1413,6 +1540,7 @@ const timer = setInterval(() => {
     write(dir, release, "");
   }
   for (const run of [first, second]) assert.strictEqual(await run.result, 0, run.output());
+  assert.match(first.output(), /Recovered the execution lock \(verify-claim\.lock\)/);
   assert.match(second.output(), /gate\/check: reused result for tree/);
   assert.strictEqual(read(dir, count), "x");
   assert.strictEqual(claude.calls().length, 1);
@@ -1448,13 +1576,57 @@ test("green verification deduplicates checks and makes one structured alignment 
   for (let audit = 0; audit < 2; audit += 1) {
     const checked = step(dir, ["audit"]);
     assert.strictEqual(checked.status, 0, checked.stdout + checked.stderr);
-    assert.match(checked.stdout, /gate\/check: reused result for tree [0-9a-f]{7}/);
-    assert.strictEqual(read(dir, count), "x");
+    assert.match(checked.stdout, audit ? /gate\/check: reused result for tree [0-9a-f]{7}/ : /gate\/check: node gate\.js/);
+    assert.strictEqual(read(dir, count), "xx");
     fs.unlinkSync(path.join(dir, ".codex/verify/fix-label/code-audit.json"));
   }
   write(dir, "src/label.js", "module.exports = 'better';\n");
   assert.strictEqual(step(dir, ["verify", "1"], claude.env).status, 0);
-  assert.strictEqual(read(dir, count), "xx");
+  assert.strictEqual(read(dir, count), "xxx");
+});
+
+test("phase verification runs affected tests and final audit runs and reuses the full suite", () => {
+  const dir = gateRepo("", gatePlan.replace("`node gate.js`", "`npm test`"));
+  const count = ".codex/autopilot/test-count.txt";
+  const getRuns = () => read(dir, count).trim().split("\n").sort();
+  // The fixture starts an independent Node test runner from within this test.
+  const env = { NODE_TEST_CONTEXT: undefined };
+  write(dir, "package.json", JSON.stringify({ scripts: { test: 'node --test "tests/*.test.js"' } }));
+  write(dir, "src/label.js", "module.exports = 'old';\n");
+  for (const name of ["label", "other", "third"]) {
+    write(dir, `tests/${name}.test.js`, `require("fs").appendFileSync(${JSON.stringify(count)}, ${JSON.stringify(`${name}\n`)});\n`
+      + (name === "label" ? 'require("../src/label"); require("node:assert").fail("recorded baseline failure");\n' : ""));
+  }
+  assert.strictEqual(step(dir, ["begin"], env).status, 0);
+  assert.deepStrictEqual(getRuns(), ["label", "other", "third"]);
+  write(dir, count, "");
+  assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
+  write(dir, "src/label.js", "module.exports = 'new';\n");
+
+  const claude = fakeClaude();
+  const verified = step(dir, ["verify", "1"], { ...claude.env, ...env });
+  assert.strictEqual(verified.status, 0, verified.stdout + verified.stderr);
+  assert.match(verified.stdout, /node --test tests\/label\.test\.js \(affected tests: tests\/label\.test\.js\)/);
+  const statusFile = ".codex/autopilot/status.json";
+  const phaseStatus = JSON.parse(read(dir, statusFile));
+  assert.strictEqual(phaseStatus.checked.full, false);
+  assert.deepStrictEqual(phaseStatus.phases["1"].preexisting, ["npm test"]);
+  assert.deepStrictEqual(getRuns(), ["label"]);
+
+  write(dir, ".codex/verify/fix-label/final-qa.md", "QA: PASS\n");
+  assert.strictEqual(step(dir, ["attest", "qa"]).status, 0);
+  write(dir, count, "");
+  const audit = step(dir, ["audit"], env);
+  assert.strictEqual(audit.status, 0, audit.stdout + audit.stderr);
+  assert.match(audit.stdout, /gate\/check: npm test/);
+  assert.strictEqual(JSON.parse(read(dir, statusFile)).checked.full, true);
+  assert.deepStrictEqual(getRuns(), ["label", "other", "third"]);
+
+  fs.unlinkSync(path.join(dir, ".codex/verify/fix-label/code-audit.json"));
+  const repeated = step(dir, ["audit"], env);
+  assert.strictEqual(repeated.status, 0, repeated.stdout + repeated.stderr);
+  assert.match(repeated.stdout, /gate\/check: reused result for tree [0-9a-f]{7}/);
+  assert.deepStrictEqual(getRuns(), ["label", "other", "third"]);
 });
 
 test("structured alignment verdict takes precedence over text and falls back for old clients", () => {

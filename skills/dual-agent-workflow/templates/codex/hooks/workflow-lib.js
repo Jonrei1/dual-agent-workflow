@@ -107,7 +107,8 @@ function headTree(repoRoot) {
 }
 
 function changedFiles(repoRoot, from, to, pathspec = triggerIgnored) {
-  return gitOut(repoRoot, ["diff", "--name-only", from, to, "--", ".", ...pathspec]).split("\n").filter(Boolean);
+  const diff = gitRun(repoRoot, ["diff", "--name-only", "-z", from, to, "--", ".", ...pathspec]);
+  return diff.status === 0 ? diff.stdout.split("\0").filter(Boolean) : [];
 }
 
 function diffText(repoRoot, from, to, pathspec = workflowPaths) {
@@ -526,7 +527,7 @@ function runClaudeAsync(repoRoot, options) {
 }
 
 // Runs a shell command without blocking: { cmd, ok, status, output }.
-function runShellAsync(repoRoot, cmd, { timeout, env } = {}) {
+function runShellAsync(repoRoot, cmd, { timeout, env, signal } = {}) {
   return new Promise((resolve) => {
     let output = "";
     let settled = false;
@@ -535,15 +536,22 @@ function runShellAsync(repoRoot, cmd, { timeout, env } = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
       resolve({ cmd, ok, status, output: output.trim() });
     };
     let child;
+    const abort = () => {
+      killTree(child?.pid);
+      finish(false, "interrupted");
+    };
+    if (signal?.aborted) return abort();
     try {
-      child = spawn(cmd, { cwd: repoRoot, shell: true, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], ...(env ? { env } : {}) });
+      child = spawn(cmd, { cwd: repoRoot, shell: true, detached: !isWindows, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], ...(env ? { env } : {}) });
     } catch (error) {
       finish(false, error.message);
       return;
     }
+    signal?.addEventListener("abort", abort, { once: true });
     timer = timeout ? setTimeout(() => { killTree(child.pid); finish(false, "timed out"); }, timeout) : null;
     child.stdout.setEncoding("utf8").on("data", (chunk) => (output += chunk));
     child.stderr.setEncoding("utf8").on("data", (chunk) => (output += chunk));
@@ -556,7 +564,7 @@ function killTree(pid) {
   if (!pid) return;
   try {
     if (isWindows) spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)], { windowsHide: true, stdio: "ignore" });
-    else process.kill(-pid, "SIGTERM");
+    else process.kill(-pid, "SIGKILL");
   } catch {
     try { process.kill(pid); } catch { /* already gone */ }
   }
@@ -621,16 +629,110 @@ function detectChecks(repoRoot) {
   ];
 }
 
+const testPatterns = {
+  node: /(?:^|\/)(?:test\/.*|test(?:-[^/]*)?|[^/]+[._-]test)\.[cm]?js$/,
+  vitest: /\.(?:test|spec)\.[cm]?[jt]sx?$/,
+  jest: /(?:^|\/)(?:__tests__\/.*|[^/]+\.(?:test|spec))\.[cm]?[jt]sx?$/,
+  pytest: /(?:^|\/)(?:test_[^/]*|[^/]*_test)\.py$/,
+  go: /_test\.go$/,
+};
+
+function testCommand(repoRoot, command) {
+  const script = /^(npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?test$/.exec(command);
+  let body = command;
+  if (script) {
+    const scripts = readJsonFile(path.join(repoRoot, "package.json"))?.scripts;
+    if (typeof scripts?.test !== "string" || scripts.pretest || scripts.posttest) return;
+    body = scripts.test.trim();
+  }
+  // Compound commands and expansions retain their original shell behavior.
+  if (/[;&|<>`$%!\\\r\n]/.test(body)) return;
+  const match = /^(?:(npx(?: --no-install)?|pnpm exec|yarn(?: exec)?|bunx(?: --no-install)?)\s+)?(vitest|jest|node\s+--test|go\s+test|(?:python3?\s+-m\s+)?pytest)(?=\s|$)/.exec(body);
+  if (!match) return;
+  const [, prefix, executable] = match;
+  const runner = executable.endsWith("pytest") ? "pytest" : executable.split(/\s+/)[0];
+  const flags = [];
+  const selectors = [];
+  const args = body.slice(match[0].length).match(/"[^"]*"|'[^']*'|\S+/g) || [];
+  if (runner === "vitest" && args[0] === "run") args.shift();
+  for (const token of args) {
+    if (runner === "vitest" && token === "--run") continue;
+    if (runner === "go" && token === "./...") continue;
+    if (/^--?[\w-]+(?:=[\w./:@,+-]+)?$/.test(token) && !/^--?(?:watch|changed|related|findRelatedTests|runTestsByPath|listTests|onlyChanged|testPath)/.test(token)) {
+      flags.push(token);
+      continue;
+    }
+    const selector = token.replace(/^("|')(.+)\1$/, "$2").replace(/^\.\//, "");
+    if (runner !== "node" || !/^[\w./ *-]+\.[cm]?js$/.test(selector) || selector.split("/").includes("..")) return;
+    selectors.push(`:(glob)${selector}`);
+  }
+  const localRunner = script && ["vitest", "jest"].includes(runner)
+    ? { npm: "npx --no-install", pnpm: "pnpm exec", yarn: "yarn exec", bun: "bunx --no-install" }[script[1]] : "";
+  const launch = [prefix || localRunner, executable].filter(Boolean).join(" ");
+  return { runner, launch, flags, selectors };
+}
+
+function selectTests(repoRoot, testFiles, changedFiles) {
+  const changed = new Set(changedFiles);
+  const stems = changedFiles.map((file) => path.posix.basename(file, path.posix.extname(file)))
+    .filter(Boolean).map((stem) => stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const stem = stems.length ? new RegExp(`(?:^|[^\\w])(?:${[...new Set(stems)].join("|")})(?!\\w)`) : null;
+  try {
+    return testFiles.filter((file) => {
+      if (changed.has(file)) return true;
+      const text = fs.readFileSync(path.join(repoRoot, file), "utf8");
+      return changedFiles.some((changedFile) => text.includes(changedFile)) || Boolean(stem?.test(text));
+    });
+  } catch {
+    return null;
+  }
+}
+
+function affectedChecks(repoRoot, commands, changedFiles) {
+  if (verifyConfig(repoRoot).affected === false || !changedFiles.length) return { commands, notes: [] };
+  const notes = [];
+  const narrowed = commands.flatMap((original) => {
+    const test = testCommand(repoRoot, original);
+    if (!test) return [original];
+    const { runner, launch, flags, selectors } = test;
+    const listed = gitRun(repoRoot, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...selectors, ...workflowPaths]);
+    if (listed.status !== 0) return [original];
+    const tests = [...new Set(listed.stdout.split("\0"))].filter((file) => file && (selectors.length || testPatterns[runner].test(file)) && fs.existsSync(path.join(repoRoot, file)));
+    if (!tests.length) return [original];
+    const changedDirs = new Set(changedFiles.map((file) => path.posix.dirname(file)));
+    const files = runner === "go" ? tests.filter((file) => changedDirs.has(path.posix.dirname(file))) : selectTests(repoRoot, tests, changedFiles);
+    if (!files || files.length > tests.length / 2) return [original];
+    if (!files.length) {
+      notes.push({ original, command: null, files });
+      return [];
+    }
+    const targets = runner === "go" ? [...new Set(files.map((file) => path.posix.dirname(file)))].map((dir) => dir === "." ? dir : `./${dir}`) : files;
+    // File names enter a shell command. Keep unfamiliar shell characters on the full command.
+    if (targets.some((file) => !/^[\w./ @()+,-]+$/.test(file))) return [original];
+    const args = targets.map((file) => {
+      const target = file.startsWith("-") ? `./${file}` : file;
+      return /[ ()]/.test(target) ? `"${target}"` : target;
+    });
+    const run = runner === "vitest" ? ["related", ...args, "--run", ...flags] : [...flags, ...args];
+    if (runner === "jest") run.unshift("--findRelatedTests");
+    const command = [launch, ...run].join(" ");
+    if (isWindows && command.length > 8000) return [original];
+    notes.push({ original, command, files });
+    return [command];
+  });
+  return { commands: narrowed, notes };
+}
+
 // Runs shell commands, concurrently by default. Builds and tests run last, one at a time, since they
 // often share output folders with other tools. Results come back in the input order.
-async function runCommandsAsync(repoRoot, commands, { timeout, env, parallel = verifyConfig(repoRoot).parallelChecks !== false } = {}) {
+async function runCommandsAsync(repoRoot, commands, { timeout, env, signal, parallel = verifyConfig(repoRoot).parallelChecks !== false } = {}) {
   const byCmd = new Map();
-  const runOne = (cmd) => runShellAsync(repoRoot, cmd, { timeout, env });
+  const runOne = (cmd) => runShellAsync(repoRoot, cmd, { timeout, env, signal });
   if (!parallel) {
     for (const cmd of commands) byCmd.set(cmd, await runOne(cmd));
   } else {
     // Builds and test suites run last, one at a time: they often share output folders, DBs or ports.
-    const serial = commands.filter((cmd) => /\b(build|test|pytest)\b/.test(cmd));
+    const serial = commands.filter((cmd) => /\b(build|test|pytest|vitest|jest)\b/.test(cmd));
     const others = commands.filter((cmd) => !serial.includes(cmd));
     for (const result of await Promise.all(others.map(runOne))) byCmd.set(result.cmd, result);
     for (const cmd of serial) byCmd.set(cmd, await runOne(cmd));
@@ -868,7 +970,7 @@ async function liveCodexThreads(options = {}) {
   if (!ids.length) return { threads: [] };
   const read = await codexAppServer(ids.map((threadId) => ({ method: "thread/read", params: { threadId, includeTurns: false } })), options);
   if (read.error) return { error: read.error };
-  const threads = read.results.map((result) => result && result.thread).filter(Boolean);
+  const threads = read.results.flatMap((result) => result?.error || !result?.thread ? [] : [result.thread]);
   return { threads };
 }
 
@@ -881,9 +983,10 @@ function samePath(a, b) {
 // subagents and Codex's side threads (titles and the like are ephemeral, threadSource
 // other than "user").
 function pickCodexSession(threads, repoRoot) {
+  const sourcePriority = (source) => source === "cli" ? 2 : Number(source === "vscode");
   const matches = (threads || [])
     .filter((thread) => {
-      if (!thread?.id || !thread.cwd) return false;
+      if (!thread?.id || !thread.cwd || !thread.path || ["systemError", "notLoaded"].includes(thread.status?.type)) return false;
       if (samePath(thread.cwd, repoRoot)) return true;
       const root = gitOut(thread.cwd, ["rev-parse", "--show-toplevel"]);
       return Boolean(root) && samePath(root, repoRoot);
@@ -897,12 +1000,12 @@ function pickCodexSession(threads, repoRoot) {
       status: (thread.status && thread.status.type) || "",
       at: thread.recencyAt || thread.updatedAt || thread.createdAt || 0,
     }))
-    .sort((a, b) => Number(b.source === "cli") - Number(a.source === "cli") || b.at - a.at);
+    .sort((a, b) => sourcePriority(b.source) - sourcePriority(a.source) || b.at - a.at);
   return { session: matches[0] || null };
 }
 
 // One session's state: { status: "idle" | "active" | "notLoaded" | "systemError" | "missing",
-// flags, lastMessage } or { error } when the daemon can't be reached. lastMessage is the
+// flags, lastTurnStatus, lastTurnCompletedAt, lastMessage } or { error } when the daemon can't be reached. lastMessage is the
 // text of Codex's latest reply (empty when the session has no saved turns yet).
 async function codexThreadState(threadId, options = {}) {
   const reply = await codexAppServer(
@@ -915,16 +1018,17 @@ async function codexThreadState(threadId, options = {}) {
   );
   if (reply.error) return { error: reply.error };
   const ids = (reply.results[0] && reply.results[0].data) || [];
-  if (!ids.includes(threadId)) return { status: "notLoaded", flags: [], lastMessage: "" };
+  if (!ids.includes(threadId)) return { status: "notLoaded", flags: [], lastTurnStatus: "", lastMessage: "" };
   const thread = reply.results[1] && reply.results[1].thread;
-  if (!thread) return { status: "missing", flags: [], lastMessage: "" };
+  if (!thread) return { status: "missing", flags: [], lastTurnStatus: "", lastMessage: "" };
   const status = (thread.status && thread.status.type) || "idle";
   const turns = (reply.results[2] && reply.results[2].thread && reply.results[2].thread.turns) || [];
   let lastMessage = "";
   for (const turn of turns) {
     for (const item of turn.items || []) if (item && item.type === "agentMessage" && item.text) lastMessage = item.text;
   }
-  return { status, flags: (thread.status && thread.status.activeFlags) || [], lastMessage };
+  const lastTurn = turns.at(-1);
+  return { status, flags: thread.status?.activeFlags || [], lastTurnStatus: lastTurn?.status || "", lastTurnCompletedAt: lastTurn?.completedAt, lastMessage };
 }
 
 // The open Codex session for repoRoot: { session } or { session: null, error }.
@@ -1023,6 +1127,8 @@ module.exports = {
   planChecklist,
   planProblems,
   detectChecks,
+  affectedChecks,
+  selectTests,
   runCommandsAsync,
   diagnosticLines,
   newFailureLines,

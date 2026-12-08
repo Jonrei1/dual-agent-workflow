@@ -198,12 +198,12 @@ function normalizeCommand(cmd) {
 // A gate passes when it exits 0, or when it fails only with errors that were already there
 // before the task started (the baseline `begin` recorded). Result: { ok, preexisting } or
 // { ok: false, gate, summary }.
-async function runGates(phase) {
+async function runGates(phase, { full, signal }) {
   const commands = [...new Set([...phase.gates, ...lib.detectChecks(repoRoot)].map(normalizeCommand))];
   const tree = snapshot();
   const inputs = gateInputs();
   const { checked } = status;
-  if (checked?.ok && checked.tree === tree && JSON.stringify(checked.commands) === JSON.stringify(commands)
+  if (checked?.ok && checked.full === full && checked.tree === tree && JSON.stringify(checked.commands) === JSON.stringify(commands)
       && Object.entries(inputs).every(([name, hash]) => checked.inputs?.[name] === hash)) {
     log(`gate/check: reused result for tree ${tree.slice(0, 7)}`);
     const previous = taskFile(`phase-${checked.phase}.checks.log`);
@@ -211,26 +211,33 @@ async function runGates(phase) {
     return checked;
   }
 
+  const checks = full ? { commands, notes: [] } : lib.affectedChecks(repoRoot, commands, lib.changedFiles(repoRoot, status.startTree, tree, lib.workflowPaths));
+  const narrowed = new Map(checks.notes.filter((note) => note.command).map((note) => [note.command, note]));
+  for (const note of checks.notes) if (!note.command) log(`gate/check: skipped ${note.original} (no affected test files)`);
   const baseline = lib.readBaseline(repoRoot, slug);
-  for (const cmd of commands) log(`gate/check: ${cmd}`);
-  const results = await lib.runCommandsAsync(repoRoot, commands, { timeout: callTimeoutMs });
-  if (status.verifyPid === process.pid && (!refreshVerifyOwner() || status.state !== "running")) throw new Usage("This verification is no longer active.");
+  for (const cmd of checks.commands) {
+    const note = narrowed.get(cmd);
+    log(`gate/check: ${cmd}${note ? ` (affected tests: ${note.files.join(", ")})` : ""}`);
+  }
+  const results = await lib.runCommandsAsync(repoRoot, checks.commands, { timeout: callTimeoutMs, signal });
+  if (signal?.aborted || (status.verifyPid === process.pid && (!refreshVerifyOwner() || status.state !== "running"))) throw new Usage("This verification is no longer active.");
   const reportDir = lib.taskVerifyDir(repoRoot, slug);
   fs.mkdirSync(reportDir, { recursive: true });
   fs.writeFileSync(path.join(reportDir, `phase-${phase.id}.checks.log`), results.map((r) => `$ ${r.cmd} (${r.status})\n${r.output}`).join("\n\n"));
-  const record = { tree, commands, inputs, phase: phase.id, ...gateResult(results, baseline) };
+  const record = { tree, commands, inputs, full, phase: phase.id, ...gateResult(results, baseline, narrowed) };
   setStatus({ checked: record });
   return record;
 }
 
-function gateResult(results, baseline) {
+function gateResult(results, baseline, narrowed) {
   const preexisting = [];
   for (const result of results) {
     if (result.ok) continue;
-    const failure = lib.classifyFailure(baseline, result.cmd, result.output);
+    const original = narrowed.get(result.cmd)?.original || result.cmd;
+    const failure = lib.classifyFailure(baseline, original, result.output);
     if (failure.preexisting) {
       log(`gate: ${result.cmd} fails only with errors that were there before the task started; not blocking`);
-      preexisting.push(result.cmd);
+      preexisting.push(original);
       continue;
     }
     const output = tail(result.output, 3000);
@@ -252,7 +259,7 @@ function gateNoteFor(phase, preexisting = []) {
 }
 
 // Normal-risk plans review the whole task on the last phase. High-risk plans review each phase.
-async function verify(phase, phaseBase, preexisting = []) {
+async function verify(phase, phaseBase, preexisting, signal) {
   const plan = readPlan();
   const once = plan.meta.risk !== "high";
   if (once && plan.phases.at(-1).id !== phase.id) {
@@ -265,9 +272,10 @@ async function verify(phase, phaseBase, preexisting = []) {
   const gateNote = gateNoteFor(phase, preexisting);
   try {
     await execFileAsync(process.execPath, [verifyScript, "--run", "--base", base, "--plan", planRel, "--phase", phase.id, "--gate", gateNote], {
-      cwd: repoRoot, windowsHide: true, timeout: 2 * callTimeoutMs, maxBuffer: 256 * 1024 * 1024,
+      cwd: repoRoot, windowsHide: true, timeout: 2 * callTimeoutMs, maxBuffer: 256 * 1024 * 1024, signal,
     });
   } catch (error) {
+    if (signal?.aborted) throw new Usage("This verification is no longer active.");
     throw new Stop("failed", `verification didn't run: ${typeof error.code === "number" ? `exit ${error.code}` : error.message}`);
   }
   if (!refreshVerifyOwner() || status.state !== "running") throw new Usage("This verification is no longer active.");
@@ -457,7 +465,7 @@ function cmdAttest() {
 }
 
 async function finishAudit(plan, useCodex, auditor, { current, head, index, inputs }) {
-  const gate = await runGates({ id: "final", gates: plan.phases.flatMap((phase) => phase.gates) });
+  const gate = await runGates({ id: "final", gates: plan.phases.flatMap((phase) => phase.gates) }, { full: true });
   if (!gate.ok) throw new Stop("failed", `Final checks failed: ${gate.gate}\n${gate.summary}`);
   fs.mkdirSync(lib.taskVerifyDir(repoRoot, slug), { recursive: true });
   fs.rmSync(taskFile("code-audit.json"), { force: true });
@@ -584,8 +592,7 @@ function executionLock({ verifyClaim = false } = {}) {
     fs.writeFileSync(path.join(pending, ownerName), JSON.stringify({ pid: process.pid, plan: planRel, command: verifyClaim ? "verify-claim" : command }));
     claimed = claim();
     if (!claimed) {
-      if (!verifyClaim && (command !== "audit" || !flags.has("--retry") || status.slug !== slug)) throw busy;
-      try { recoverExecutionLock(lock, busy, verifyClaim); }
+      try { recoverExecutionLock(lock, busy); }
       catch (error) {
         if (verifyClaim && error === busy) return null;
         throw error;
@@ -595,7 +602,6 @@ function executionLock({ verifyClaim = false } = {}) {
         if (verifyClaim) return null;
         throw busy;
       }
-      if (!verifyClaim) log("Recovered the execution lock left by the interrupted audit.");
     }
   } finally {
     if (!claimed) releaseExecutionLock(pending, ownerName);
@@ -612,7 +618,7 @@ function releaseExecutionLock(lock, ownerName) {
   }
 }
 
-function recoverExecutionLock(lock, busy, verifyClaim) {
+function recoverExecutionLock(lock, busy, expectedPid) {
   let owners;
   try { owners = fs.readdirSync(lock); }
   catch (error) {
@@ -623,16 +629,17 @@ function recoverExecutionLock(lock, busy, verifyClaim) {
   const ownerName = owners?.[0];
   if (owners && (owners.length !== 1 || !/^execution-owner-[\w-]+\.json$/.test(ownerName))) throw busy;
   const owner = readJson(ownerName ? path.join(lock, ownerName) : lock);
-  const recoverable = verifyClaim ? owner?.command === "verify-claim"
-    : owner?.plan === planRel && (owner.command === "audit" || (!owner.command && status.step === "audit"));
-  if (!recoverable || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw busy;
+  if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0 || (expectedPid && owner.pid !== expectedPid)) throw busy;
   try { process.kill(owner.pid, 0); }
   catch (error) {
     if (error.code !== "ESRCH") throw busy;
-    if (ownerName) return releaseExecutionLock(lock, ownerName);
-    // Legacy locks were regular files. Unlink cannot remove a replacement lock directory.
-    try { fs.unlinkSync(lock); }
-    catch (error) { if (error.code !== "ENOENT") throw busy; }
+    if (ownerName) releaseExecutionLock(lock, ownerName);
+    else {
+      // Legacy locks were regular files. Unlink cannot remove a replacement lock directory.
+      try { fs.unlinkSync(lock); }
+      catch (error) { if (error.code !== "ENOENT") throw busy; }
+    }
+    log(`Recovered the execution lock (${path.basename(lock)}) left by process ${owner.pid}.`);
     return;
   }
   throw busy;
@@ -666,7 +673,7 @@ async function cmdHandoff() {
   }
   const message = handoffMessage();
   const config = lib.verifyConfig(repoRoot).handoff || {};
-  const pinned = flagValue("--thread") || config.thread || "";
+  const explicitThread = flagValue("--thread");
   if (!plan.phases.length) throw new Usage("Frontend-only plan: run begin, build the frontend, then audit; no backend handoff is needed.");
   if (flagValue("--phase")) findPhase(flagValue("--phase"));
   const unlock = executionLock();
@@ -680,11 +687,15 @@ async function cmdHandoff() {
     }
     const selected = flagValue("--phase");
     if (selected && status.phases?.[selected]?.verdict === "PASS" && !flags.has("--continue")) throw new Usage(`Phase ${selected} already passed; do not dispatch it again.`);
-    const found = pinned ? { session: { id: pinned } } : await lib.findCodexSession(repoRoot);
+    const last = readJson(handoffPath);
+    const previous = !explicitThread && last?.plan === planRel && last.thread ? await lib.codexThreadState(last.thread) : null;
+    const sticky = ["idle", "active"].includes(previous?.status);
+    const pinned = explicitThread || config.thread;
+    const found = sticky ? { session: { id: last.thread, cwd: last.cwd, source: last.source, status: previous.status } }
+      : pinned ? { session: { id: pinned } } : await lib.findCodexSession(repoRoot);
     // Discovery touches no thread, so any failure there is safe to replace with headless Codex.
     if (found.error) log(`Could not reach the open Codex terminal (${found.error}); running Codex headlessly instead.`);
     if (found.session) {
-      const last = readJson(handoffPath);
       const { id: thread } = found.session;
       if (last?.via === "codex queue" && last.plan === planRel && last.phase === selected && status.step === "dispatched") {
         if (last.thread === thread) {
@@ -694,7 +705,7 @@ async function cmdHandoff() {
           log(`Handoff moved from Codex session ${last.thread} to ${thread}.`);
         }
       }
-      const before = await lib.codexThreadState(thread);
+      const before = sticky ? previous : await lib.codexThreadState(thread);
       const lastMessageHash = before.error ? undefined : lib.textHash(before.lastMessage ?? "");
       setStatus({ state: "running", reason: "", step: "dispatched" });
       const at = status.updated;
@@ -787,6 +798,7 @@ const stopReasons = {
   missing: "the Codex session was closed before the run finished",
   systemError: "Codex reported a system error",
 };
+const interruptibleSteps = new Set(["implement", "verify", "gate-failed", "rework", "dispatched"]);
 
 async function cmdWait() {
   const handoff = readJson(handoffPath) || {};
@@ -799,7 +811,7 @@ async function cmdWait() {
   const waitingSince = Date.now();
   let started = false;
   let last = "";
-  let lastCheck = 0;
+  let lastStrikeCheck = 0;
   let strikes = 0;
   let notice = "";
   console.log(`Waiting for ${planRel} (since ${sinceText})${thread ? `, watching Codex session ${thread}` : ""}...`);
@@ -818,31 +830,37 @@ async function cmdWait() {
       }
     }
 
-    if (thread && Date.now() - lastCheck >= waitTiming.checkMs) {
-      lastCheck = Date.now();
+    if (thread) {
       const state = await lib.codexThreadState(thread);
       const latest = readJson(statusPath);
-      if (latest?.slug === slug && latest.updated !== current.updated) continue;
+      const observed = latest?.slug === slug ? latest : null;
+      if (observed && observed.updated !== current.updated && observed.state !== "running") continue;
       if (!state.error) {
-        if (state.status === "systemError") return codexStopped(state, mine ? current : null);
+        if (state.status === "systemError") return codexStopped(state, observed);
+        if (Date.parse(observed?.updated) > dispatchedAt || state.status === "active") started = true;
         if (handoff.lastMessageHash && !["notLoaded", "missing"].includes(state.status)
             && typeof state.lastMessage === "string" && lib.textHash(state.lastMessage) !== handoff.lastMessageHash) started = true;
-        const quietSince = mine ? Date.parse(current.updated) : since;
+        const ended = state.lastTurnCompletedAt;
+        if (started && observed?.state === "running" && interruptibleSteps.has(observed.step)
+            && state.lastTurnStatus === "interrupted" && (ended == null || ended >= Math.floor(dispatchedAt / 1000))) {
+          return codexStopped(state, observed, "interrupted in Codex");
+        }
+        const quietSince = observed ? Date.parse(observed.updated) : since;
         const quiet = Date.now() - quietSince >= waitTiming.quietMs;
         if (state.status === "active") {
-          started = true;
           strikes = 0;
           const waiting = state.flags.includes("waitingOnApproval") ? "approval" : state.flags.includes("waitingOnUserInput") ? "input" : "";
           const text = waiting ? `Codex is waiting for your ${waiting} in its panel (session ${thread}).` : "";
           if (text && text !== notice) console.log(`[${new Date().toISOString()}] ${text}`);
           notice = text;
-        } else if (started && stopReasons[state.status] && quiet && Date.now() - dispatchedAt >= waitTiming.graceMs) {
-          strikes += 1;
-        } else {
+        } else if (!started || !stopReasons[state.status] || !quiet || Date.now() - dispatchedAt < waitTiming.graceMs) {
           strikes = 0;
+        } else if (Date.now() - lastStrikeCheck >= waitTiming.checkMs) {
+          lastStrikeCheck = Date.now();
+          strikes += 1;
         }
         if (strikes >= 2) {
-          return codexStopped(state, mine ? current : null);
+          return codexStopped(state, observed);
         }
       }
     }
@@ -861,8 +879,7 @@ async function cmdWait() {
 
 // Codex's turn ended (or its session went away) while the run was still going. Mark the run
 // stuck so a `handoff --continue` can resume it, and give Claude Codex's last words.
-function codexStopped(state, current) {
-  const reason = stopReasons[state.status] || `Codex session is ${state.status}`;
+function codexStopped(state, current, reason = stopReasons[state.status] || `Codex session is ${state.status}`) {
   if (!current) {
     console.log(`\nRun ${slug}: NOT STARTED -- ${reason}, and it never ran \`begin\`.`);
     if (state.lastMessage) console.log(`\nCodex's last message:\n${tail(state.lastMessage.trim(), 1500).replace(/^/gm, "  ")}`);
@@ -871,10 +888,29 @@ function codexStopped(state, current) {
   }
   status = current;
   logPath = path.join(runDir, `${slug}.log`);
-  setStatus({ state: "stuck", reason: `${reason} (last step: ${current.step || "-"}, phase ${current.phase || "-"})` });
+  stopRun(`${reason} (last step: ${current.step || "-"}, phase ${current.phase || "-"})`);
   log(`=== stuck: ${status.reason}`);
   console.log(waitSummary(status, state.lastMessage));
   return exitCodes.stuck;
+}
+
+function stopRun(reason) {
+  const pid = status.verifyPid;
+  if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid) {
+    try {
+      process.kill(pid, 0);
+      if (process.platform === "win32") lib.killTree(pid);
+      else process.kill(pid, "SIGTERM");
+    } catch (error) {
+      if (error.code !== "ESRCH") log(`Could not stop verifier ${pid}: ${error.message}`);
+    }
+    const busy = new Usage("Lock owner is still active");
+    for (const file of ["execution.lock", "verify-claim.lock"]) {
+      try { recoverExecutionLock(path.join(runDir, file), busy, pid); }
+      catch (error) { if (error !== busy) throw error; }
+    }
+  }
+  setStatus({ state: "stuck", reason, verifyPid: undefined, heartbeat: undefined });
 }
 
 // ---- Codex-driven steps ----
@@ -987,6 +1023,8 @@ function refreshVerifyOwner() {
 
 async function cmdVerify(id = phaseArg) {
   const phase = findPhase(id);
+  const controller = new AbortController();
+  const interrupt = () => controller.abort();
   let waitedFor;
   for (;;) {
     // Serialize the read and publication of verifyPid, including simultaneous starts.
@@ -1015,20 +1053,24 @@ async function cmdVerify(id = phaseArg) {
     }
     await new Promise((resolve) => setTimeout(resolve, waitTiming.pollMs));
   }
+  process.once("SIGINT", interrupt);
+  process.once("SIGTERM", interrupt);
   const heartbeat = setInterval(() => {
     if (refreshVerifyOwner() && status.state === "running") setStatus({ heartbeat: new Date().toISOString() });
   }, waitTiming.checkMs);
   try {
-    return await verifyPhase(phase, Boolean(waitedFor));
+    return await verifyPhase(phase, Boolean(waitedFor), controller.signal);
   } finally {
+    process.removeListener("SIGINT", interrupt);
+    process.removeListener("SIGTERM", interrupt);
     clearInterval(heartbeat);
     if (refreshVerifyOwner()) setStatus({ verifyPid: undefined, heartbeat: undefined });
   }
 }
 
-async function verifyPhase(phase, waited) {
+async function verifyPhase(phase, waited, signal) {
   const previous = waited && status.step === "verified" && status.phases?.[phase.id]?.verdict === "PASS" ? status.checked : null;
-  const gate = frontendOwnership(phase) || await runGates(phase);
+  const gate = frontendOwnership(phase) || await runGates(phase, { full: false, signal });
   if (!gate.ok) {
     const failures = (status.gateFailures || 0) + 1;
     if (failures >= maxGateFailures) {
@@ -1041,7 +1083,7 @@ async function verifyPhase(phase, waited) {
     return exitCodes.gate;
   }
   setStatus({ step: "verify", gateFailures: 0 });
-  if (gate === previous || await verify(phase, status.phaseBase, gate.preexisting)) {
+  if (gate === previous || await verify(phase, status.phaseBase, gate.preexisting, signal)) {
     setStatus({ step: "verified" });
     const phases = readPlan().phases;
     const next = phases[phases.findIndex((candidate) => candidate.id === phase.id) + 1];
@@ -1082,7 +1124,10 @@ function cmdStop() {
     throw new Usage(`no active run for ${planRel}`);
   }
   const reason = flagValue("--reason") || "Codex stopped (no reason given)";
-  throw new Stop("stuck", `${reason} (at phase ${status.phase || "-"}, step ${status.step || "-"})`);
+  stopRun(`${reason} (at phase ${status.phase || "-"}, step ${status.step || "-"})`);
+  log(`=== stuck: ${status.reason}`);
+  console.error(`\nSTUCK: ${status.reason}`);
+  return exitCodes.stuck;
 }
 
 async function cmdClose() {
