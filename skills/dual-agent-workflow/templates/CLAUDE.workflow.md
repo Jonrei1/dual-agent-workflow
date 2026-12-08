@@ -65,8 +65,8 @@ CLAUDE.local.md.
 ### Finish
 - After all implementation and UI work, run one full /ponytail-review from the task baseline through the working tree. Fix Must findings, write .codex/verify/<slug>/final-qa.md ending `QA: PASS` or `QA: NEEDS REWORK`, then run `node .codex/autopilot.js attest <plan> qa`. Report Should and Nice findings.
 - Run `node .codex/autopilot.js audit <plan>` with run_in_background: true. Codex audits the backend diff only for plans with backend phases and risk: high or review: codex; its findings go back to Codex for up to two reworks. Otherwise the audit records your QA. Completion needs a current PASS.
-- After the audit passes, propose one commit per phase on the task branch. The user merges the task branch.
-- After the commits, run `node .codex/autopilot.js finish <plan>`; it switches the workflow gates off.
+- After the audit passes, use one AskUserQuestion to request approval for every phase commit on the task branch. List each commit's files and proposed message in order. The approval covers exactly those commits in that order.
+- Stop the approved sequence at the first commit failure. After all approved commits succeed, run `node .codex/autopilot.js finish <plan>` to switch off the workflow gates. The user merges the task branch.
 - close updates the graph; after direct code edits, run graphify update . once.
 <!-- /only -->
 <!-- only:claude -->
@@ -77,7 +77,12 @@ CLAUDE.local.md.
 - Write .codex/tasks/<YYYY-MM-DD>-<slug>.md from the template below (25 lines max), using the actual diff: what shipped, verdicts, baseline failures and follow-ups. Record paused or unfinished work as such.
 
 ### Commits
+<!-- only:dual -->
+- Use the approved sequence in Finish for phase commits. Before any retry or commit outside that sequence, show the files, diff summary and proposed message and wait for explicit approval through AskUserQuestion.
+<!-- /only -->
+<!-- only:claude -->
 - Before every git commit (phase, frontend, QA fix or retry), show the files, diff summary and proposed message; ask with AskUserQuestion and wait for explicit approval. Prior approval never covers another commit.
+<!-- /only -->
 - Never commit failed or unfinished phases; skip empty commits. Explain shared files before approval when phases overlap.
 - Use `git commit --only -m "<message>" -- <explicit paths>` as a standalone command; never git add . or -A. If a file also contains pre-existing user changes, stop and explain.
 - Message: the plan's Suggested commit or `<type>(<slug>): phase <N> - <title>`. Final summaries list the base HEAD and all commit SHAs.

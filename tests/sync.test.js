@@ -48,6 +48,98 @@ test("install records the owned scripts in a manifest at the plugin's version", 
   for (const file of [".codex/autopilot.js", ".codex/hooks/claude-verify.js", ".codex/hooks/workflow-lib.js", ".codex/workflow/CODEX.md"]) assert.ok(manifest.files.includes(file), file);
 });
 
+const preCommit = (dir) => path.resolve(dir, git(dir, "rev-parse", "--git-path", "hooks").stdout.trim(), "pre-commit");
+
+test("dual mode installs and refreshes the executable Git hook and single-agent modes remove it", () => {
+  const dir = tempProject();
+  const file = preCommit(dir);
+  const original = fs.readFileSync(file, "utf8");
+  assert.match(original, /^#!\/bin\/sh\n# Owned by dual-agent-workflow\n/);
+  assert.match(original, /exec node "\$root\/\.codex\/hooks\/claude-commit-gate\.js" --git/);
+  if (process.platform !== "win32") assert.ok(fs.statSync(file).mode & 0o100);
+  assert.strictEqual(JSON.parse(read(dir, ".codex/workflow-manifest.json")).gitHook, "pre-commit");
+  fs.appendFileSync(file, "# stale hook\n");
+  assert.match(installerRun(dir, ["--sync"]).stdout, /updated .*pre-commit/);
+  assert.strictEqual(fs.readFileSync(file, "utf8"), original);
+
+  for (const mode of ["--claude-only", "--codex-only"]) {
+    assert.strictEqual(installerRun(dir, [...plain, mode]).status, 0);
+    assert.ok(!fs.existsSync(file));
+    assert.strictEqual(JSON.parse(read(dir, ".codex/workflow-manifest.json")).gitHook, undefined);
+    assert.strictEqual(installerRun(dir, [...plain, "--dual"]).status, 0);
+    assert.ok(fs.existsSync(file));
+  }
+});
+
+test("sync preserves a foreign pre-commit hook and respects core.hooksPath", () => {
+  const dir = tempProject();
+  const file = preCommit(dir);
+  const foreign = "#!/bin/sh\necho custom hook\n";
+  fs.writeFileSync(file, foreign);
+  assert.match(installerRun(dir, ["--sync"]).stdout, /pre-commit hook.*left unchanged/);
+  assert.strictEqual(JSON.parse(read(dir, ".codex/workflow-manifest.json")).gitHook, undefined);
+  assert.strictEqual(installerRun(dir, [...plain, "--codex-only"]).status, 0);
+  assert.strictEqual(fs.readFileSync(file, "utf8"), foreign);
+
+  assert.strictEqual(git(dir, "config", "core.hooksPath", "custom-hooks").status, 0);
+  assert.match(installerRun(dir, ["--sync", "--dual"]).stdout, /core\.hooksPath is set.*left unchanged/);
+  assert.strictEqual(fs.readFileSync(file, "utf8"), foreign);
+  assert.ok(!fs.existsSync(path.join(dir, "custom-hooks")));
+});
+
+test("sync freezes upgrades during a fresh running or paused run and upgrades after finish", () => {
+  const dir = tempProject();
+  const plan = ".codex/plans/frozen.md";
+  const status = ".codex/autopilot/status.json";
+  fs.mkdirSync(path.join(dir, ".codex/autopilot"), { recursive: true });
+  fs.writeFileSync(path.join(dir, plan), "# Frozen\n");
+  editManifest(dir, (manifest) => (manifest.version = "4.0.0"));
+  fs.writeFileSync(path.join(dir, ".codex/hooks/claude-commit-gate.js"), "// old gate\n");
+  fs.appendFileSync(preCommit(dir), "# old hook\n");
+  const frozen = [".codex/hooks/claude-commit-gate.js", ".codex/workflow-manifest.json", ".git/info/exclude", "CLAUDE.local.md", path.relative(dir, preCommit(dir))];
+  const original = frozen.map((file) => read(dir, file));
+  const updated = new Date().toISOString();
+  for (const state of ["running", "paused"]) {
+    const text = JSON.stringify({ slug: "frozen", plan, state, updated });
+    fs.writeFileSync(path.join(dir, status), text);
+    const result = installerRun(dir, ["--sync"]);
+    assert.strictEqual(result.status, 0, result.stderr);
+    assert.strictEqual(result.stdout.trim(), "dual-agent-workflow sync: upgrade deferred until autopilot finish");
+    assert.deepStrictEqual(frozen.map((file) => read(dir, file)), original);
+    assert.strictEqual(read(dir, status), text);
+  }
+  fs.writeFileSync(path.join(dir, status), JSON.stringify({ slug: "frozen", plan, state: "done", updated }));
+  const finished = spawnSync(process.execPath, [".codex/autopilot.js", "finish", plan], { cwd: dir, encoding: "utf8" });
+  assert.strictEqual(finished.status, 0, finished.stdout + finished.stderr);
+  assert.match(installerRun(dir, ["--sync"]).stdout, /updated/);
+  assert.doesNotMatch(read(dir, ".codex/hooks/claude-commit-gate.js"), /old gate/);
+  assert.doesNotMatch(fs.readFileSync(preCommit(dir), "utf8"), /old hook/);
+
+  fs.writeFileSync(path.join(dir, status), JSON.stringify({ slug: "frozen", plan, state: "running", updated }));
+  fs.writeFileSync(path.join(dir, ".codex/hooks/claude-commit-gate.js"), "// old gate\n");
+  assert.strictEqual(installerRun(dir, plain).status, 0);
+  assert.doesNotMatch(read(dir, ".codex/hooks/claude-commit-gate.js"), /old gate/);
+});
+
+test("sync upgrades with a terminal or stale run status", () => {
+  const dir = tempProject();
+  const status = ".codex/autopilot/status.json";
+  const gate = ".codex/hooks/claude-commit-gate.js";
+  fs.mkdirSync(path.join(dir, ".codex/autopilot"), { recursive: true });
+  const recent = new Date().toISOString();
+  const stale = new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString();
+  for (const [state, updated] of [["done", stale], ["done", recent], ["stuck", recent], ["failed", recent], ["paused", stale], ["running", stale]]) {
+    const text = JSON.stringify({ state, updated });
+    fs.writeFileSync(path.join(dir, status), text);
+    fs.writeFileSync(path.join(dir, gate), "// old gate\n");
+    const result = installerRun(dir, ["--sync"]);
+    assert.strictEqual(result.status, 0, result.stderr);
+    assert.match(result.stdout, /updated .*claude-commit-gate\.js/, `${state} at ${updated}`);
+    assert.doesNotMatch(read(dir, gate), /old gate/);
+    assert.strictEqual(read(dir, status), text);
+  }
+});
+
 test("sync replaces a stale autopilot, removes dropped scripts and updates the workflow section", () => {
   const dir = tempProject();
   editManifest(dir, (manifest) => {

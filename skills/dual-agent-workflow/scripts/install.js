@@ -73,6 +73,15 @@ const templates = path.join(__dirname, "..", "templates");
 const pluginRoot = path.join(__dirname, "..", "..", "..");
 const pluginVersion = readJson(path.join(pluginRoot, "package.json"))?.version || readJson(path.join(pluginRoot, ".claude-plugin", "plugin.json"))?.version || "0.0.0";
 const MANIFEST = ".codex/workflow-manifest.json";
+const COMMIT_GATE = ".codex/hooks/claude-commit-gate.js";
+const HOOK_NAME = "pre-commit";
+const HOOK_OWNER = "# Owned by dual-agent-workflow";
+const COMMIT_HOOK = `#!/bin/sh
+${HOOK_OWNER}
+root=$(git rev-parse --show-toplevel) || exit 1
+[ -e "$root/.codex/autopilot/status.json" ] || exit 0
+exec node "$root/${COMMIT_GATE}" --git
+`;
 // Scripts the workflow owns: always the plugin's version, and removed once a later version drops them.
 const OWNED = ["codex/hooks/claude-verify.js", "codex/hooks/workflow-lib.js", "codex/hooks/claude-plan-gate.js", "codex/hooks/claude-completion-gate.js", "codex/hooks/claude-commit-gate.js", "codex/autopilot.js"];
 const CODEX_RULES = ".codex/workflow/CODEX.md";
@@ -299,7 +308,7 @@ function throughLink(root, rel) {
 // A file git tracks is never written: teammates would see the change, and two developers
 // setting up the workflow would get merge conflicts. The refusal is a notice, not a failure,
 // so the rest of the upgrade still completes.
-function write(file, content, step, note) {
+function write(file, content, step, note, mode) {
   const rel = projectRel(file);
   if (rel && isTracked(projectDir, rel)) {
     return record(step, null, "tracked by git, left unchanged (setup only writes local files)");
@@ -311,6 +320,7 @@ function write(file, content, step, note) {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(temp, content);
+    if (mode && !isWindows) fs.chmodSync(temp, mode);
     fs.renameSync(temp, file);
   } catch (error) {
     fs.rmSync(temp, { force: true });
@@ -610,6 +620,53 @@ function readManifest(root) {
   return manifest && typeof manifest === "object" && !Array.isArray(manifest) ? manifest : null;
 }
 
+function runStatus(root) {
+  return readJson(path.join(root, ".codex", "autopilot", "status.json"));
+}
+
+function installCommitHook(root, mode, previous) {
+  const enabled = mode === "dual" && !isTracked(root, COMMIT_GATE) && !throughLink(root, COMMIT_GATE);
+  const configured = gitIn(root, ["config", "--get", "core.hooksPath"]);
+  if (configured.status === 0) {
+    if (enabled || previous.gitHook) notices.push("core.hooksPath is set; the Git pre-commit hook was left unchanged.");
+    return previous.gitHook === HOOK_NAME;
+  }
+  const hooks = lib.gitOut(root, ["rev-parse", "--git-path", "hooks"]);
+  if (!hooks) return previous.gitHook === HOOK_NAME;
+  const dir = path.resolve(root, hooks);
+  const file = path.join(dir, HOOK_NAME);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  const safeDir = !fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink();
+  const current = safeDir && stat?.isFile() ? readText(file) : null;
+  const owned = current?.split(/\r?\n/, 2)[1] === HOOK_OWNER;
+  if (!safeDir || (stat && !owned)) {
+    if (enabled) notices.push("Existing Git pre-commit hook or linked hooks directory is user-owned; left unchanged.");
+    return false;
+  }
+  if (enabled) {
+    if (current !== COMMIT_HOOK || (!isWindows && !(stat.mode & 0o100))) {
+      write(file, COMMIT_HOOK, HOOK_NAME, "installed the workflow's Git commit gate", 0o755);
+    }
+    return owned || results.some((r) => r.step === HOOK_NAME && r.ok === true);
+  }
+  if (!owned) return false;
+  // An owned hook is shared with linked worktrees that still use the gate.
+  const worktrees = lib.gitOut(root, ["worktree", "list", "--porcelain", "-z"]);
+  if (!worktrees || worktrees.split("\0").filter((entry) => entry.startsWith("worktree ")).some((entry) => {
+    const worktree = path.resolve(entry.slice(9));
+    return worktree !== path.resolve(root) && (readManifest(worktree)?.mode === "dual" || lib.runStates.includes(runStatus(worktree)?.state));
+  })) return false;
+  if (dryRun) return true;
+  try {
+    fs.unlinkSync(file);
+    changed.push(`${HOOK_NAME} (removed)`);
+    return false;
+  } catch (error) {
+    record(HOOK_NAME, false, `couldn't remove: ${error.message}`);
+    return true;
+  }
+}
+
 function setupProject(root, graphify, mode) {
   projectDir = root;
   if (!sync) console.log(`\nProject: ${root} (${mode === "dual" ? "Claude + Codex" : `${mode} only`}; local only: no tracked file is changed)`);
@@ -651,6 +708,7 @@ function setupProject(root, graphify, mode) {
   }
   mergeProjectHooks(root, mode);
   updateExclude(root);
+  const gitHook = installCommitHook(root, mode, previous);
 
   if (!dryRun) {
     const complete = results.every((r) => r.ok !== false);
@@ -659,8 +717,10 @@ function setupProject(root, graphify, mode) {
     const manifest = complete
       ? { version: pluginVersion, mode, ...(guards ? {} : { guards: false }), files: ownedPaths, managed }
       : { ...previous, mode, ...(guards ? {} : { guards: false }), files: [...new Set([...(Array.isArray(previous.files) ? previous.files : []), ...installedClaude])] };
+    if (gitHook) manifest.gitHook = HOOK_NAME;
+    else delete manifest.gitHook;
     const text = JSON.stringify(manifest, null, 2) + "\n";
-    if ((complete || installedClaude.length) && readText(path.join(root, MANIFEST)) !== text) write(path.join(root, MANIFEST), text, MANIFEST, complete ? `workflow v${pluginVersion}` : "kept ownership after partial setup");
+    if ((complete || installedClaude.length || gitHook !== (previous.gitHook === HOOK_NAME)) && readText(path.join(root, MANIFEST)) !== text) write(path.join(root, MANIFEST), text, MANIFEST, complete ? `workflow v${pluginVersion}` : "kept ownership after partial setup");
   }
 
   if (!dryRun && !sync) {
@@ -700,6 +760,11 @@ function projectMode(root, manifest) {
 function syncProject() {
   const root = projectRoot();
   if (!root) return;
+  const status = runStatus(root);
+  if (["running", "paused"].includes(status?.state) && Date.now() - Date.parse(status.updated) < 6 * 60 * 60 * 1000) {
+    console.log("dual-agent-workflow sync: upgrade deferred until autopilot finish");
+    return;
+  }
   projectDir = root;
   if (isTracked(root, MANIFEST)) {
     notices.push(`${MANIFEST} is committed to git, so it isn't trusted and the project isn't synced. Remove it from git (git rm --cached ${MANIFEST}), then run /dual-agent-workflow:setup --project-only.`);

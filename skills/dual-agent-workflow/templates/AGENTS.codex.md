@@ -16,6 +16,7 @@ frontend), check, review and ask the user before every commit. Read only the fil
 - Plans, reports and rules are local through .git/info/exclude; never add them to git or .gitignore.
 <!-- only:dual -->
 - Never run git commit, git add, git stash or git push. Leave each verified phase uncommitted for Claude.
+- The Git pre-commit hook enforces the audit requirement for commits during a run.
 <!-- /only -->
 <!-- only:codex -->
 - Never stash or push.

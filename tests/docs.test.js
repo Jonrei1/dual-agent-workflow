@@ -90,5 +90,10 @@ test("Claude's rules wire in the evidence the audit requires", () => {
   const [claude, codex] = rules("dual");
   for (const term of ["attest <plan> ui", "attest <plan> qa", "QA: PASS", "final-ui-audit.md", "finish <plan>", "**Contract:**"]) assert.ok(claude.includes(term), term);
   assert.match(codex, /\*\*Contract:\*\*/);
+  assert.match(claude, /After the audit passes, use one AskUserQuestion.*each commit's files and proposed message.*exactly those commits in that order/);
+  assert.match(claude, /Stop the approved sequence at the first commit failure.*After all approved commits succeed.*autopilot\.js finish/);
+  assert.match(codex, /Never run git commit/);
+  assert.match(codex, /Git pre-commit hook enforces the audit requirement/);
+  assert.match(rules("claude")[0], /Before every git commit .*Prior approval never covers another commit/);
   assert.match(read(path.join(templates, "codex", "hooks", "claude-verify.js")), /\*\*Contract:\*\*/);
 });
