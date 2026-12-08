@@ -39,8 +39,11 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { execFile, spawnSync } = require("node:child_process");
+const { promisify } = require("node:util");
 const lib = require("./hooks/workflow-lib");
+
+const execFileAsync = promisify(execFile);
 
 const valueFlags = new Set(["--thread", "--phase", "--since", "--timeout", "--wait", "--reason"]);
 const args = process.argv.slice(2);
@@ -110,8 +113,29 @@ function log(line) {
 }
 
 function setStatus(fields) {
-  status = { ...status, ...fields, updated: new Date().toISOString() };
-  fs.writeFileSync(statusPath, JSON.stringify(status, null, 2) + "\n");
+  const next = { ...status, ...fields, updated: new Date().toISOString() };
+  const text = JSON.stringify(next, null, 2) + "\n";
+  const pending = `${statusPath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(pending, text);
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        fs.renameSync(pending, statusPath);
+        break;
+      } catch (error) {
+        if (!["EPERM", "EBUSY", "EACCES"].includes(error.code)) throw error;
+        if (attempt === 20) {
+          fs.writeFileSync(statusPath, text);
+          break;
+        }
+        // Windows can briefly deny replacing a file that another process is reading.
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+    }
+    status = next;
+  } finally {
+    fs.rmSync(pending, { force: true });
+  }
 }
 
 function run(command, commandArgs, options = {}) {
@@ -173,16 +197,34 @@ function normalizeCommand(cmd) {
 
 // A gate passes when it exits 0, or when it fails only with errors that were already there
 // before the task started (the baseline `begin` recorded). Result: { ok, preexisting } or
-// { ok: false, gate, output, newLines, summary }.
+// { ok: false, gate, summary }.
 async function runGates(phase) {
-  const baseline = lib.readBaseline(repoRoot, slug);
-  const preexisting = [];
   const commands = [...new Set([...phase.gates, ...lib.detectChecks(repoRoot)].map(normalizeCommand))];
+  const tree = snapshot();
+  const inputs = gateInputs();
+  const { checked } = status;
+  if (checked?.ok && checked.tree === tree && JSON.stringify(checked.commands) === JSON.stringify(commands)
+      && Object.entries(inputs).every(([name, hash]) => checked.inputs?.[name] === hash)) {
+    log(`gate/check: reused result for tree ${tree.slice(0, 7)}`);
+    const previous = taskFile(`phase-${checked.phase}.checks.log`);
+    if (checked.phase !== phase.id && fs.existsSync(previous)) fs.copyFileSync(previous, taskFile(`phase-${phase.id}.checks.log`));
+    return checked;
+  }
+
+  const baseline = lib.readBaseline(repoRoot, slug);
   for (const cmd of commands) log(`gate/check: ${cmd}`);
   const results = await lib.runCommandsAsync(repoRoot, commands, { timeout: callTimeoutMs });
+  if (status.verifyPid === process.pid && (!refreshVerifyOwner() || status.state !== "running")) throw new Usage("This verification is no longer active.");
   const reportDir = lib.taskVerifyDir(repoRoot, slug);
   fs.mkdirSync(reportDir, { recursive: true });
   fs.writeFileSync(path.join(reportDir, `phase-${phase.id}.checks.log`), results.map((r) => `$ ${r.cmd} (${r.status})\n${r.output}`).join("\n\n"));
+  const record = { tree, commands, inputs, phase: phase.id, ...gateResult(results, baseline) };
+  setStatus({ checked: record });
+  return record;
+}
+
+function gateResult(results, baseline) {
+  const preexisting = [];
   for (const result of results) {
     if (result.ok) continue;
     const failure = lib.classifyFailure(baseline, result.cmd, result.output);
@@ -194,10 +236,10 @@ async function runGates(phase) {
     const output = tail(result.output, 3000);
     // A killed run's partial output (e.g. pytest progress dots) is not a diagnosis.
     if (result.status === "timed out") {
-      return { ok: false, gate: result.cmd, output, newLines: [], summary: `Status: timed out after ${Math.round(callTimeoutMs / 60000)} min (killed; output is partial, likely a hung test)\n\nPartial output:\n${output}` };
+      return { ok: false, preexisting, gate: result.cmd, summary: `Status: timed out after ${Math.round(callTimeoutMs / 60000)} min (killed; output is partial, likely a hung test)\n\nPartial output:\n${output}` };
     }
     const newPart = failure.known && failure.newLines.length ?`New since the task started:\n${failure.newLines.slice(0, 60).join("\n")}\n\nFull output:\n` : "";
-    return { ok: false, gate: result.cmd, output, newLines: failure.newLines, summary: `Status: ${result.status}\n${newPart}${output}` };
+    return { ok: false, preexisting, gate: result.cmd, summary: `Status: ${result.status}\n${newPart}${output}` };
   }
   return { ok: true, preexisting };
 }
@@ -210,7 +252,7 @@ function gateNoteFor(phase, preexisting = []) {
 }
 
 // Normal-risk plans review the whole task on the last phase. High-risk plans review each phase.
-function verify(phase, phaseBase, preexisting = []) {
+async function verify(phase, phaseBase, preexisting = []) {
   const plan = readPlan();
   const once = plan.meta.risk !== "high";
   if (once && plan.phases.at(-1).id !== phase.id) {
@@ -221,10 +263,14 @@ function verify(phase, phaseBase, preexisting = []) {
   const base = once && lib.treeExists(repoRoot, status.startTree) ? status.startTree : phaseBase;
   log(`verify: phase ${phase.id} (alignment after green gates and checks${base === phaseBase ? "" : ", over the whole task"})`);
   const gateNote = gateNoteFor(phase, preexisting);
-  const result = run(process.execPath, [verifyScript, "--run", "--base", base, "--plan", planRel, "--phase", phase.id, "--gate", gateNote], {
-    timeout: 2 * callTimeoutMs,
-  });
-  if (result.error || result.status !== 0) throw new Stop("failed", `verification didn't run: ${result.error?.message || `exit ${result.status}`}`);
+  try {
+    await execFileAsync(process.execPath, [verifyScript, "--run", "--base", base, "--plan", planRel, "--phase", phase.id, "--gate", gateNote], {
+      cwd: repoRoot, windowsHide: true, timeout: 2 * callTimeoutMs, maxBuffer: 256 * 1024 * 1024,
+    });
+  } catch (error) {
+    throw new Stop("failed", `verification didn't run: ${typeof error.code === "number" ? `exit ${error.code}` : error.message}`);
+  }
+  if (!refreshVerifyOwner() || status.state !== "running") throw new Usage("This verification is no longer active.");
   const state = readJson(taskFile("state.json")) || {};
   const verdict = state.lastVerdict || "none";
   if (verdict === "NOT RUN") throw new Stop("failed", `the alignment review didn't start; see ${taskFileRel("last.log")}`);
@@ -512,13 +558,13 @@ function handoffMessage() {
     : `Execute ${planRel}. Follow ${lib.codexRulesRel}, section Full plan execution. The task baseline is already recorded; do not run begin again.`;
 }
 
-function recordHandoff(via, thread, message, session = {}) {
-  const record = { phase: flagValue("--phase"), slug, plan: planRel, via, thread: thread || "", source: session.source || "", cwd: session.cwd || "", message, at: new Date().toISOString() };
+function recordHandoff(via, message, session = {}, at = new Date().toISOString(), lastMessageHash) {
+  const record = { phase: flagValue("--phase"), slug, plan: planRel, via, thread: session.id || "", source: session.source || "", cwd: session.cwd || "", message, at, lastMessageHash };
   fs.writeFileSync(handoffPath, JSON.stringify(record, null, 2) + "\n");
 }
 
-function executionLock() {
-  const lock = path.join(runDir, "execution.lock");
+function executionLock({ verifyClaim = false } = {}) {
+  const lock = path.join(runDir, verifyClaim ? "verify-claim.lock" : "execution.lock");
   const busy = new Usage("A Codex dispatch or audit is already active. Wait for it; do not dispatch twice. If its process crashed, inspect execution.lock before removing it.");
   const pending = fs.mkdtempSync(path.join(runDir, "execution-owner-"));
   const ownerName = `${path.basename(pending)}.json`;
@@ -535,14 +581,21 @@ function executionLock() {
   let claimed = false;
   try {
     // Publish complete owner metadata in one rename. Every owner has a distinct filename.
-    fs.writeFileSync(path.join(pending, ownerName), JSON.stringify({ pid: process.pid, plan: planRel, command }));
+    fs.writeFileSync(path.join(pending, ownerName), JSON.stringify({ pid: process.pid, plan: planRel, command: verifyClaim ? "verify-claim" : command }));
     claimed = claim();
     if (!claimed) {
-      if (command !== "audit" || !flags.has("--retry") || status.slug !== slug) throw busy;
-      recoverExecutionLock(lock, busy);
+      if (!verifyClaim && (command !== "audit" || !flags.has("--retry") || status.slug !== slug)) throw busy;
+      try { recoverExecutionLock(lock, busy, verifyClaim); }
+      catch (error) {
+        if (verifyClaim && error === busy) return null;
+        throw error;
+      }
       claimed = claim();
-      if (!claimed) throw busy;
-      log("Recovered the execution lock left by the interrupted audit.");
+      if (!claimed) {
+        if (verifyClaim) return null;
+        throw busy;
+      }
+      if (!verifyClaim) log("Recovered the execution lock left by the interrupted audit.");
     }
   } finally {
     if (!claimed) releaseExecutionLock(pending, ownerName);
@@ -559,7 +612,7 @@ function releaseExecutionLock(lock, ownerName) {
   }
 }
 
-function recoverExecutionLock(lock, busy) {
+function recoverExecutionLock(lock, busy, verifyClaim) {
   let owners;
   try { owners = fs.readdirSync(lock); }
   catch (error) {
@@ -570,8 +623,9 @@ function recoverExecutionLock(lock, busy) {
   const ownerName = owners?.[0];
   if (owners && (owners.length !== 1 || !/^execution-owner-[\w-]+\.json$/.test(ownerName))) throw busy;
   const owner = readJson(ownerName ? path.join(lock, ownerName) : lock);
-  if (owner?.plan !== planRel || (owner.command !== "audit" && (owner.command || status.step !== "audit"))
-      || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw busy;
+  const recoverable = verifyClaim ? owner?.command === "verify-claim"
+    : owner?.plan === planRel && (owner.command === "audit" || (!owner.command && status.step === "audit"));
+  if (!recoverable || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw busy;
   try { process.kill(owner.pid, 0); }
   catch (error) {
     if (error.code !== "ESRCH") throw busy;
@@ -589,12 +643,13 @@ function describeSession(session) {
   return `${session.id}${details ? ` (${details})` : ""}${session.cwd ? ` in ${session.cwd}` : ""}`;
 }
 
-function queueInto(thread, message, session = { id: thread }) {
+function queueInto(session, message, at, lastMessageHash) {
+  const thread = session.id;
   const result = runCodex(["queue", "--thread", thread, "--message", message, "--resume"], { timeout: 60 * 1000 });
   const output = `${result.stdout || ""}${result.stderr || ""}`.trim();
   saveOutput("queue", result);
   if (!lib.queueFailed(result)) {
-    recordHandoff("codex queue", thread, message, session);
+    recordHandoff("codex queue", message, session, at, lastMessageHash);
     console.log(`\nSent to Codex session ${describeSession(session)}:\n  ${message}`);
     if (output) console.log(output);
     return true;
@@ -621,7 +676,7 @@ async function cmdHandoff() {
     else {
       const previousState = status.state;
       if (["failed", "stuck"].includes(previousState) && !flags.has("--continue")) throw new Usage("Resume the stopped phase with --continue; do not reset its baseline.");
-      requireActive();
+      requireActive({ mark: false });
     }
     const selected = flagValue("--phase");
     if (selected && status.phases?.[selected]?.verdict === "PASS" && !flags.has("--continue")) throw new Usage(`Phase ${selected} already passed; do not dispatch it again.`);
@@ -630,21 +685,37 @@ async function cmdHandoff() {
     if (found.error) log(`Could not reach the open Codex terminal (${found.error}); running Codex headlessly instead.`);
     if (found.session) {
       const last = readJson(handoffPath);
-      if (last?.via === "codex queue" && last.plan === planRel && last.phase === selected && status.step === "dispatched") throw new Usage("This phase is already queued in the open Codex session; run wait instead of dispatching twice.");
-      setStatus({ step: "dispatched" });
-      if (queueInto(found.session.id, message, found.session)) return 0;
-      // A failed queue may still have delivered the message. Only an idle or closed session is
-      // safe to replace; anything else could run the phase twice.
-      const state = await lib.codexThreadState(found.session.id);
+      const { id: thread } = found.session;
+      if (last?.via === "codex queue" && last.plan === planRel && last.phase === selected && status.step === "dispatched") {
+        if (last.thread === thread) {
+          if (Date.now() - Date.parse(last.at) < waitTiming.startMs) throw new Usage("This phase is already queued in the open Codex session; run wait instead of dispatching twice.");
+          log(`Re-queueing the handoff to Codex session ${thread} after the startup window elapsed.`);
+        } else {
+          log(`Handoff moved from Codex session ${last.thread} to ${thread}.`);
+        }
+      }
+      const before = await lib.codexThreadState(thread);
+      const lastMessageHash = before.error ? undefined : lib.textHash(before.lastMessage ?? "");
+      setStatus({ state: "running", reason: "", step: "dispatched" });
+      const at = status.updated;
+      if (queueInto(found.session, message, at, lastMessageHash)) return 0;
+      // A loaded session can still receive the message after queue reports a failure.
+      const state = await lib.codexThreadState(thread);
       if (state.status === "active") {
-        recordHandoff("codex queue", found.session.id, message, found.session);
-        log(`codex queue reported a failure, but session ${found.session.id} is working; treating the phase as dispatched. Run wait.`);
+        recordHandoff("codex queue", message, found.session, at, lastMessageHash);
+        log(`codex queue reported a failure, but session ${thread} is working; treating the phase as dispatched. Run wait.`);
         return 0;
       }
+      if (state.status === "idle") {
+        recordHandoff("codex queue", message, found.session, at, lastMessageHash);
+        setStatus({ step: "queue-failed" });
+        throw new Stop("failed", `Codex queue failed while session ${thread} is still loaded and idle. Run wait to check the handoff or retry handoff with --continue.`);
+      }
       if (state.error) throw new Stop("failed", `Codex queue failed and the session state is unknown (${state.error}); not starting a second execution. Inspect the queue log, then retry.`);
-      log(`Codex session ${found.session.id} is ${state.status} after a failed queue; running Codex headlessly instead.`);
+      if (!["notLoaded", "missing"].includes(state.status)) throw new Stop("failed", `Codex queue failed and session ${thread} reported ${state.status}. Inspect the queue log, then retry handoff with --continue.`);
+      log(`Codex session ${thread} is ${state.status} after a failed queue; running Codex headlessly instead.`);
     }
-    recordHandoff("codex exec", "", message);
+    recordHandoff("codex exec", message);
     console.log(`Running Codex headlessly for ${planRel}${selected ? ` phase ${selected}` : ""}. No open panel is required.`);
     // The host owns coordination: .codex and .git are protected in Codex's workspace sandbox.
     for (const phase of plan.phases.filter((item) => !selected || item.id === selected)) {
@@ -707,6 +778,7 @@ const waitTiming = {
   checkMs: Number(process.env.CCW_WAIT_CHECK_MS) || 30 * 1000,
   quietMs: Number(process.env.CCW_WAIT_QUIET_MS) || 60 * 1000,
   graceMs: Number(process.env.CCW_WAIT_GRACE_MS) || 2 * 60 * 1000,
+  startMs: Number(process.env.CCW_WAIT_START_MS) || 10 * 60 * 1000,
 };
 
 const stopReasons = {
@@ -723,7 +795,9 @@ async function cmdWait() {
   const timeoutMs = Number(flagValue("--timeout") || 6 * 60 * 60) * 1000;
   // Watch the Codex session the plan went to, when the handoff knows it.
   const thread = handoff.slug === slug && handoff.via === "codex queue" ? handoff.thread : "";
-  const started = Date.now();
+  const dispatchedAt = Date.parse(handoff.at) || since;
+  const waitingSince = Date.now();
+  let started = false;
   let last = "";
   let lastCheck = 0;
   let strikes = 0;
@@ -732,6 +806,7 @@ async function cmdWait() {
   for (; ;) {
     const current = readJson(statusPath) || {};
     const mine = current.slug === slug && Date.parse(current.updated || 0) >= since;
+    if (thread && current.slug === slug && Date.parse(current.updated) > dispatchedAt) started = true;
     if (mine) {
       const line = `${current.state} | phase ${current.phase || "-"} | ${current.step || "-"}`;
       if (line !== last) console.log(`[${new Date().toISOString()}] ${line}`);
@@ -743,30 +818,40 @@ async function cmdWait() {
       }
     }
 
-    if (thread && Date.now() - lastCheck >= waitTiming.checkMs && Date.now() - since >= waitTiming.graceMs) {
+    if (thread && Date.now() - lastCheck >= waitTiming.checkMs) {
       lastCheck = Date.now();
       const state = await lib.codexThreadState(thread);
+      const latest = readJson(statusPath);
+      if (latest?.slug === slug && latest.updated !== current.updated) continue;
       if (!state.error) {
+        if (state.status === "systemError") return codexStopped(state, mine ? current : null);
+        if (handoff.lastMessageHash && !["notLoaded", "missing"].includes(state.status)
+            && typeof state.lastMessage === "string" && lib.textHash(state.lastMessage) !== handoff.lastMessageHash) started = true;
         const quietSince = mine ? Date.parse(current.updated) : since;
         const quiet = Date.now() - quietSince >= waitTiming.quietMs;
         if (state.status === "active") {
+          started = true;
           strikes = 0;
           const waiting = state.flags.includes("waitingOnApproval") ? "approval" : state.flags.includes("waitingOnUserInput") ? "input" : "";
           const text = waiting ? `Codex is waiting for your ${waiting} in its panel (session ${thread}).` : "";
           if (text && text !== notice) console.log(`[${new Date().toISOString()}] ${text}`);
           notice = text;
-        } else if (stopReasons[state.status] && quiet) {
+        } else if (started && stopReasons[state.status] && quiet && Date.now() - dispatchedAt >= waitTiming.graceMs) {
           strikes += 1;
         } else {
           strikes = 0;
         }
-        if (strikes >= 2 || (state.status === "systemError" && quiet)) {
+        if (strikes >= 2) {
           return codexStopped(state, mine ? current : null);
         }
       }
     }
 
-    if (Date.now() - started > timeoutMs) {
+    if (thread && !started && Date.now() - dispatchedAt >= waitTiming.startMs) {
+      console.log(`\nRun ${slug}: NOT STARTED -- Codex showed no progress after the handoff.`);
+      return exitCodes.stuck;
+    }
+    if (Date.now() - waitingSince > timeoutMs) {
       console.log(`\nStopped waiting after ${Math.round(timeoutMs / 60000)} min. ${mine ? `Last state: ${last}` : "Codex hasn't started the run yet (no `begin`)."}`);
       return exitCodes.timeout;
     }
@@ -878,18 +963,71 @@ async function cmdPhase(id = phaseArg) {
     fs.rmSync(taskFile("code-audit.json"), { force: true });
     delete phases[phase.id];
   }
-  setStatus({ phase: phase.id, phases, step: "implement", attempt: 0, gateFailures: 0, phaseBase, auditVerdict: null, ...(rework ? { attest: {} } : {}) });
+  setStatus({ phase: phase.id, phases, step: "implement", attempt: 0, gateFailures: 0, phaseBase, verifyPid: undefined, heartbeat: undefined, auditVerdict: null, ...(rework ? { attest: {} } : {}) });
   log(`--- phase ${phase.id}: ${phase.title} (starting snapshot ${phaseBase.slice(0, 7)})`);
   console.log(`Implement phase ${phase.id}, then run: node .codex/autopilot.js verify ${planRel} ${phase.id}`);
   console.log(`If you can't finish it within its scope, run: node .codex/autopilot.js stop ${planRel} --reason "<what blocks it>"`);
 }
 
+function verifyInProgress() {
+  const { verifyPid, heartbeat } = status;
+  if (!Number.isSafeInteger(verifyPid) || verifyPid <= 0 || verifyPid === process.pid
+      || !(Date.now() - Date.parse(heartbeat) < 2 * waitTiming.checkMs)) return false;
+  try { process.kill(verifyPid, 0); }
+  catch (error) { return error.code !== "ESRCH"; }
+  return true;
+}
+
+function refreshVerifyOwner() {
+  const current = readJson(statusPath);
+  if (current?.slug !== slug || current.verifyPid !== process.pid || current.phaseBase !== status.phaseBase) return false;
+  status = current;
+  return true;
+}
+
 async function cmdVerify(id = phaseArg) {
-  requireActive();
   const phase = findPhase(id);
-  if (status.phase !== phase.id || !lib.treeExists(repoRoot, status.phaseBase)) {
-    throw new Usage(`phase ${phase.id} wasn't started; run \`node .codex/autopilot.js phase ${planRel} ${phase.id}\` first`);
+  let waitedFor;
+  for (;;) {
+    // Serialize the read and publication of verifyPid, including simultaneous starts.
+    const unlock = executionLock({ verifyClaim: true });
+    if (unlock) {
+      try {
+        status = readJson(statusPath) || {};
+        requireActive({ mark: false });
+        if (status.phase !== phase.id || !lib.treeExists(repoRoot, status.phaseBase)) {
+          throw new Usage(`phase ${phase.id} wasn't started; run \`node .codex/autopilot.js phase ${planRel} ${phase.id}\` first`);
+        }
+        if (!verifyInProgress()) {
+          // The previous verifier may have published its verdict and exited during the PID check.
+          const latest = readJson(statusPath);
+          if (!latest || latest.updated !== status.updated || latest.verifyPid !== status.verifyPid) continue;
+          setStatus({ state: "running", reason: "", verifyPid: process.pid, heartbeat: new Date().toISOString() });
+          break;
+        }
+        if (waitedFor !== status.verifyPid) {
+          waitedFor = status.verifyPid;
+          log(`verify: waiting for process ${waitedFor}`);
+        }
+      } finally {
+        unlock();
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, waitTiming.pollMs));
   }
+  const heartbeat = setInterval(() => {
+    if (refreshVerifyOwner() && status.state === "running") setStatus({ heartbeat: new Date().toISOString() });
+  }, waitTiming.checkMs);
+  try {
+    return await verifyPhase(phase, Boolean(waitedFor));
+  } finally {
+    clearInterval(heartbeat);
+    if (refreshVerifyOwner()) setStatus({ verifyPid: undefined, heartbeat: undefined });
+  }
+}
+
+async function verifyPhase(phase, waited) {
+  const previous = waited && status.step === "verified" && status.phases?.[phase.id]?.verdict === "PASS" ? status.checked : null;
   const gate = frontendOwnership(phase) || await runGates(phase);
   if (!gate.ok) {
     const failures = (status.gateFailures || 0) + 1;
@@ -903,7 +1041,7 @@ async function cmdVerify(id = phaseArg) {
     return exitCodes.gate;
   }
   setStatus({ step: "verify", gateFailures: 0 });
-  if (verify(phase, status.phaseBase, gate.preexisting)) {
+  if (gate === previous || await verify(phase, status.phaseBase, gate.preexisting)) {
     setStatus({ step: "verified" });
     const phases = readPlan().phases;
     const next = phases[phases.findIndex((candidate) => candidate.id === phase.id) + 1];

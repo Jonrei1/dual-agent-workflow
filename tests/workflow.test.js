@@ -514,25 +514,67 @@ test("handoff with no open session starts Codex headlessly and cannot pass faile
   assert.strictEqual(JSON.parse(read(dir, ".codex/autopilot/handoff.json")).via, "codex exec");
 });
 
-test("a queued phase is resumed visibly and cannot be queued twice", () => {
+test("a queued phase allows a same-session retry after the startup window and can move sessions", () => {
   const dir = workflowRepo();
-  const codex = fakeCodex({ threads: [liveThread(liveId, dir)] });
-  let result = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--phase", "1"], codex.env);
+  const previousMessage = "The result of an earlier turn.";
+  const codex = fakeCodex({ threads: [liveThread(liveId, dir, { turns: [{ items: [{ type: "agentMessage", text: previousMessage }] }] })] });
+  const args = ["handoff", ".codex/plans/add-badge.md", "--phase", "1"];
+  let result = autopilot(dir, args, codex.env);
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
   assert.match(fs.readFileSync(codex.argsFile, "utf8"), /--resume/);
-  result = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--phase", "1"], codex.env);
+  assert.strictEqual(JSON.parse(read(dir, ".codex/autopilot/handoff.json")).lastMessageHash, lib.textHash(previousMessage));
+  result = autopilot(dir, args, codex.env);
   assert.strictEqual(result.status, 1, result.stdout + result.stderr);
   assert.match(result.stderr, /already queued/);
+
+  const handoffFile = ".codex/autopilot/handoff.json";
+  const statusFile = ".codex/autopilot/status.json";
+  const at = new Date(Date.now() - 60_000).toISOString();
+  write(dir, handoffFile, JSON.stringify({ ...JSON.parse(read(dir, handoffFile)), at }));
+  const dispatched = JSON.stringify({ ...JSON.parse(read(dir, statusFile)), updated: at });
+  write(dir, statusFile, dispatched);
+  const expiredEnv = { ...codex.env, CCW_WAIT_START_MS: "1000" };
+  const waited = autopilot(dir, ["wait", args[1], "--timeout", "5"], expiredEnv);
+  assert.strictEqual(waited.status, 4, waited.stdout + waited.stderr);
+  assert.match(waited.stdout, /NOT STARTED/);
+  assert.strictEqual(read(dir, statusFile), dispatched);
+  result = autopilot(dir, args, expiredEnv);
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Re-queueing the handoff.*startup window elapsed/);
+  assert.ok(Date.parse(JSON.parse(read(dir, handoffFile)).at) > Date.parse(at));
+
+  const nextThread = "22222222-2222-4222-8222-222222222222";
+  const next = fakeCodex({ threads: [liveThread(nextThread, dir)] });
+  result = autopilot(dir, args, next.env);
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, new RegExp(`Handoff moved from Codex session ${liveId} to ${nextThread}`));
+  assert.match(fs.readFileSync(next.argsFile, "utf8"), new RegExp(`queue --thread ${nextThread}`));
+  assert.strictEqual(JSON.parse(read(dir, ".codex/autopilot/handoff.json")).thread, nextThread);
 });
 
-test("a failed queue into an idle session falls back to headless Codex once", () => {
+test("a failed queue into a loaded idle session stops and permits an explicit retry", () => {
   const dir = workflowRepo();
   const codex = fakeCodex({ threads: [liveThread(liveId, dir)], queueCode: 1, execute: true });
+  const args = ["handoff", ".codex/plans/add-badge.md", "--phase", "1"];
+  const result = autopilot(dir, args, codex.env);
+  assert.strictEqual(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /still loaded and idle.*Run wait.*retry handoff with --continue/);
+  assert.match(read(dir, ".codex/autopilot/status.json"), /"state": "failed"/);
+  assert.match(fs.readFileSync(codex.argsFile, "utf8"), /^queue /);
+  assert.strictEqual(JSON.parse(read(dir, ".codex/autopilot/handoff.json")).thread, liveId);
+  const retry = fakeCodex({ threads: [liveThread(liveId, dir)] });
+  assert.strictEqual(autopilot(dir, [...args, "--continue"], retry.env).status, 0);
+  assert.match(fs.readFileSync(retry.argsFile, "utf8"), /^queue /);
+});
+
+test("a failed queue falls back to headless Codex when the session is no longer loaded", () => {
+  const dir = workflowRepo();
+  const codex = fakeCodex({ threads: [], queueCode: 1, execute: true });
   const claude = fakeClaude();
   const env = { PATH: `${codex.env.PATH.split(path.delimiter)[0]}${path.delimiter}${claude.env.PATH}` };
-  const result = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--phase", "1"], env);
-  assert.match(result.stdout, /is idle after a failed queue; running Codex headlessly instead/);
-  assert.doesNotMatch(result.stdout, /Paste this into Codex/);
+  const result = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--phase", "1", "--thread", liveId], env);
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /is notLoaded after a failed queue; running Codex headlessly instead/);
   assert.ok(JSON.parse(fs.readFileSync(codex.argsFile, "utf8")).includes("workspace-write"));
   assert.strictEqual(JSON.parse(read(dir, ".codex/autopilot/handoff.json")).via, "codex exec");
 });
@@ -746,6 +788,17 @@ test("Claude's commit gate requires a current audit on a non-default branch", ()
   assert.strictEqual(started.branch, "task/fix-label");
   assert.strictEqual(git(dir, "branch", "--show-current"), started.branch);
   assert.strictEqual(hook("git status"), undefined);
+  for (const command of [
+    'echo "git commit"', 'echo "a; git commit"', "echo 'line one\ngit commit'", "echo >|git commit",
+    "cat <<'END'\ngit commit\nEND", "cat <<-END\n\tgit commit\n\tEND",
+    "cat <<FIRST <<SECOND\ngit commit\nFIRST\ngit commit\nSECOND",
+    'Write-Output @"\ngit commit\n"@',
+  ]) assert.strictEqual(hook(command), undefined, command);
+  for (const command of [
+    '  GIT_OPTION="value with spaces" git commit -m change', 'echo x && git commit',
+    'echo x || git commit', 'echo x; git commit', 'echo x | git commit', '(git commit)',
+    "cat <<END\ngit commit\nEND\ngit commit",
+  ]) assert.strictEqual(hook(command).permissionDecision, "deny", command);
   assert.match(hook().permissionDecisionReason, /needs a passing final code audit/);
   for (const state of ["paused", "stuck", "failed", "done"]) {
     write(dir, statusFile, JSON.stringify({ ...started, state }));
@@ -784,6 +837,56 @@ test("Claude's commit gate requires a current audit on a non-default branch", ()
   assert.match(hook().permissionDecisionReason, /working tree changed/);
 });
 
+test("the installed Git hook accepts only audited changes during an active run in a linked worktree", () => {
+  const dir = gateRepo("");
+  git(dir, "symbolic-ref", "HEAD", "refs/heads/main");
+  git(dir, "add", "--", "gate.js");
+  git(dir, "commit", "-qm", "initial");
+  const worktree = path.join(path.dirname(dir), `${path.basename(dir)} linked`);
+  git(dir, "worktree", "add", "-qb", "task/fix-label", worktree);
+  assert.strictEqual(install(worktree, ["--sync"]).status, 0);
+  assert.strictEqual(install(dir, ["--codex-only"]).status, 0);
+
+  const plan = ".codex/plans/fix-label.md";
+  const status = ".codex/autopilot/status.json";
+  const report = ".codex/verify/fix-label/code-audit.json";
+  write(worktree, plan, gatePlan);
+  const base = lib.snapshot(worktree);
+  write(worktree, status, JSON.stringify({ state: "done", plan, slug: "fix-label", startTree: base }));
+  const commit = (...args) => spawnSync("git", ["commit", "-qm", "verified", ...args], { cwd: worktree, encoding: "utf8" });
+  const denied = (reason, ...args) => {
+    const result = commit(...args);
+    assert.strictEqual(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, reason);
+  };
+  write(worktree, "gate.js", "// staged, unaudited\n");
+  git(worktree, "add", "gate.js");
+  write(worktree, "gate.js", "// audited update\n");
+  write(worktree, "second.js", "// audited addition\n");
+  denied(/needs a passing final code audit/);
+  const audit = { verdict: "PASS", auditor: "Claude", base, tree: lib.snapshot(worktree),
+    planHash: lib.fileHash(path.join(worktree, plan)), configHash: lib.fileHash(path.join(worktree, ".codex/verify.json")) };
+  write(worktree, report, JSON.stringify({ ...audit, verdict: "NEEDS REWORK" }));
+  denied(/needs a passing final code audit/);
+  write(worktree, report, JSON.stringify({ ...audit, tree: base }));
+  denied(/working tree changed/);
+  write(worktree, report, JSON.stringify({ ...audit, planHash: "outdated" }));
+  denied(/passing audit is stale/);
+  write(worktree, report, JSON.stringify(audit));
+  denied(/proposed commit contains changes that differ/);
+  git(worktree, "symbolic-ref", "HEAD", "refs/heads/master");
+  denied(/Switch to a task branch/);
+  git(worktree, "symbolic-ref", "HEAD", "refs/heads/task/fix-label");
+
+  const first = commit("--only", "--", "gate.js");
+  assert.strictEqual(first.status, 0, first.stderr);
+  assert.strictEqual(git(worktree, "show", "HEAD:gate.js"), "// audited update");
+  git(worktree, "add", "second.js");
+  const second = commit();
+  assert.strictEqual(second.status, 0, second.stderr);
+  assert.strictEqual(lib.headTree(worktree), audit.tree);
+});
+
 test("sync adds the commit gate to an older install and skips a tracked copy", () => {
   const dir = gateRepo("");
   const script = ".codex/hooks/claude-commit-gate.js";
@@ -818,6 +921,8 @@ test("the verifier sends a long alignment prompt to Claude over stdin", () => {
 
 test("the Codex audit uses the open CLI, covers committed backend changes and expires after edits", () => {
   const dir = gateRepo("", highRiskGatePlan);
+  // Model a checkpoint committed by an older installation without the Git hook.
+  fs.unlinkSync(path.resolve(dir, git(dir, "rev-parse", "--git-path", "hooks"), "pre-commit"));
   completion(dir, { hook_event_name: "SessionStart" });
   assert.strictEqual(step(dir, ["begin"]).status, 0);
   assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
@@ -1115,6 +1220,45 @@ function runningRepo(thread) {
 
 const fastWait = { CCW_WAIT_POLL_MS: "100", CCW_WAIT_CHECK_MS: "200", CCW_WAIT_QUIET_MS: "1", CCW_WAIT_GRACE_MS: "1" };
 
+test("wait gives a queued turn time to start and preserves the status at the startup deadline", () => {
+  const dir = runningRepo(liveId);
+  const statusFile = ".codex/autopilot/status.json";
+  const handoffFile = ".codex/autopilot/handoff.json";
+  const status = read(dir, statusFile);
+  const before = "An earlier turn finished.";
+  const messages = (text) => [{ items: [{ type: "agentMessage", text }] }];
+  const codex = fakeCodex({ threads: [liveThread(liveId, dir, { turns: messages(before) })] });
+  const handoff = JSON.parse(read(dir, handoffFile));
+  write(dir, handoffFile, JSON.stringify({ ...handoff, at: JSON.parse(status).updated, lastMessageHash: lib.textHash(before) }));
+
+  const env = { ...codex.env, ...fastWait, CCW_WAIT_START_MS: "1800" };
+  const short = step(dir, ["wait", "--timeout", "0.6"], env);
+  assert.strictEqual(short.status, 6, short.stdout + short.stderr);
+  assert.strictEqual(read(dir, statusFile), status);
+  fs.writeFileSync(codex.threadsFile, "[]");
+  const expired = step(dir, ["wait", "--timeout", "5"], env);
+  assert.strictEqual(expired.status, 4, expired.stdout + expired.stderr);
+  assert.match(expired.stdout, /NOT STARTED/);
+  assert.strictEqual(read(dir, statusFile), status);
+
+  fs.writeFileSync(codex.threadsFile, JSON.stringify([liveThread(liveId, dir, { turns: messages("The new turn stopped.") })]));
+  const stopped = step(dir, ["wait", "--timeout", "5"], { ...env, CCW_WAIT_START_MS: "600000" });
+  assert.strictEqual(stopped.status, 4, stopped.stdout + stopped.stderr);
+  assert.match(stopped.stdout, /STUCK -- Codex stopped without finishing/);
+  assert.match(stopped.stdout, /The new turn stopped/);
+});
+
+test("wait reports a system error before a queued turn starts", () => {
+  const dir = runningRepo(liveId);
+  const handoffFile = ".codex/autopilot/handoff.json";
+  const handoff = JSON.parse(read(dir, handoffFile));
+  write(dir, handoffFile, JSON.stringify({ ...handoff, at: JSON.parse(read(dir, ".codex/autopilot/status.json")).updated }));
+  const codex = fakeCodex({ threads: [liveThread(liveId, dir, { status: { type: "systemError" } })] });
+  const result = step(dir, ["wait", "--timeout", "2"], { ...codex.env, ...fastWait, CCW_WAIT_GRACE_MS: "600000" });
+  assert.strictEqual(result.status, 4, result.stdout + result.stderr);
+  assert.match(result.stdout, /Codex reported a system error/);
+});
+
 test("wait notices Codex stopped without finishing and passes on its last message", () => {
   const dir = runningRepo(liveId);
   const lastMessage = "Execution stopped at the TypeScript gate: master-product-export.service.ts is missing exceljs.";
@@ -1137,10 +1281,15 @@ test("wait notices the Codex session was closed mid-run", () => {
 
 test("wait keeps waiting while Codex is working", () => {
   const dir = runningRepo(liveId);
+  const status = read(dir, ".codex/autopilot/status.json");
+  const handoffFile = ".codex/autopilot/handoff.json";
+  const handoff = JSON.parse(read(dir, handoffFile));
+  write(dir, handoffFile, JSON.stringify({ ...handoff, at: JSON.parse(status).updated }));
   const codex = fakeCodex({ threads: [liveThread(liveId, dir, { status: { type: "active", activeFlags: ["waitingOnApproval"] } })] });
-  const result = step(dir, ["wait", "--timeout", "2"], { ...codex.env, ...fastWait });
+  const result = step(dir, ["wait", "--timeout", "2"], { ...codex.env, ...fastWait, CCW_WAIT_START_MS: "1" });
   assert.strictEqual(result.status, 6, result.stdout + result.stderr);
   assert.match(result.stdout, /Codex is waiting for your approval in its panel/);
+  assert.strictEqual(read(dir, ".codex/autopilot/status.json"), status);
 });
 
 test("verify carries baseline check failures into one alignment review", () => {
@@ -1161,33 +1310,128 @@ test("verify carries baseline check failures into one alignment review", () => {
 
 test("a new project check failure exits 2 without any Claude call, then stops on the third failure", () => {
   const dir = gateRepo("");
-  write(dir, "check.js", 'const fs = require("fs"); const text = fs.readFileSync("check-errors.txt", "utf8"); process.stdout.write(text); process.exit(text ? 1 : 0);');
-  write(dir, "check-errors.txt", "");
+  const errors = ".codex/autopilot/check-errors.txt";
+  write(dir, "check.js", `const text = require("fs").readFileSync(${JSON.stringify(errors)}, "utf8"); process.stdout.write(text); process.exit(text ? 1 : 0);`);
+  write(dir, errors, "");
   write(dir, ".codex/verify.json", JSON.stringify({ checks: ["node check.js"] }));
   assert.strictEqual(step(dir, ["begin"]).status, 0);
   assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
-  write(dir, "check-errors.txt", "new check failure");
+  write(dir, errors, "new check failure");
   const claude = fakeClaude();
   const result = step(dir, ["verify", "1"], claude.env);
   assert.strictEqual(result.status, 2, result.stdout + result.stderr);
   assert.match(result.stdout, /New since the task started:\nnew check failure/);
   assert.strictEqual(step(dir, ["verify", "1"], claude.env).status, 2);
-  assert.strictEqual(step(dir, ["verify", "1"], claude.env).status, 4);
+  const last = step(dir, ["verify", "1"], claude.env);
+  assert.strictEqual(last.status, 4);
+  assert.match(last.stdout, /gate\/check: node check\.js/);
   assert.strictEqual(claude.calls().length, 0);
+
+  const failedTree = JSON.parse(read(dir, ".codex/autopilot/status.json")).checked.tree;
+  write(dir, errors, "");
+  const recovered = step(dir, ["verify", "1"], claude.env);
+  assert.strictEqual(recovered.status, 0, recovered.stdout + recovered.stderr);
+  assert.match(recovered.stdout, /gate\/check: node check\.js/);
+  const { checked } = JSON.parse(read(dir, ".codex/autopilot/status.json"));
+  assert.strictEqual(checked.tree, failedTree);
+  assert.strictEqual(checked.ok, true);
+});
+
+test("status publication retries a blocked rename and falls back to writing the status", () => {
+  const dir = gateRepo("");
+  assert.strictEqual(step(dir, ["begin"]).status, 0);
+  const root = ".codex/autopilot";
+  const preload = `${root}/block-status-rename.cjs`;
+  const attempts = `${root}/rename-attempts.txt`;
+  write(dir, preload, `const fs = require("node:fs");
+const path = require("node:path");
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  if (path.basename(to) !== "status.json") return rename(from, to);
+  fs.appendFileSync(${JSON.stringify(attempts)}, "x");
+  throw Object.assign(new Error("status is open in another process"), { code: "EPERM" });
+};
+`);
+  const requirePath = path.join(dir, preload).replace(/\\/g, "/");
+  const result = step(dir, ["phase", "1"], { NODE_OPTIONS: `--require "${requirePath}"` });
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  assert.ok(read(dir, attempts).length > 2, "both status updates retried the rename");
+  const status = JSON.parse(read(dir, `${root}/status.json`));
+  assert.strictEqual(status.phase, "1");
+  assert.strictEqual(status.step, "implement");
+  assert.ok(!fs.readdirSync(path.join(dir, root)).some((file) => file.endsWith(".tmp")));
+});
+
+test("concurrent verifies wait for one gate result and ignore a dead verifier", async () => {
+  const dir = gateRepo("");
+  const root = ".codex/autopilot";
+  const count = `${root}/gate-count.txt`;
+  const release = `${root}/release-gate`;
+  const statusFile = `${root}/status.json`;
+  write(dir, ".codex/verify.json", JSON.stringify({ checks: [], baseline: false }));
+  write(dir, "gate.js", `const fs = require("fs");
+fs.appendFileSync(${JSON.stringify(count)}, "x");
+const deadline = Date.now() + 15000;
+const timer = setInterval(() => {
+  if (fs.existsSync(${JSON.stringify(release)})) clearInterval(timer);
+  else if (Date.now() >= deadline) process.exit(1);
+}, 20);
+`);
+  assert.strictEqual(step(dir, ["begin"]).status, 0);
+  assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
+  const dead = spawn(process.execPath, ["-e", ""]);
+  await new Promise((resolve) => dead.once("close", resolve));
+  write(dir, statusFile, JSON.stringify({ ...JSON.parse(read(dir, statusFile)), verifyPid: dead.pid, heartbeat: new Date().toISOString() }));
+  write(dir, count, "");
+
+  const claude = fakeClaude();
+  const env = { ...process.env, ...claude.env, CCW_WAIT_POLL_MS: "25", CCW_WAIT_CHECK_MS: "500" };
+  const verify = () => {
+    const child = spawn(process.execPath, [".codex/autopilot.js", "verify", ".codex/plans/fix-label.md", "1"], { cwd: dir, env });
+    let output = "";
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", (data) => { output += data; });
+    return { pid: child.pid, output: () => output, result: new Promise((resolve) => child.once("close", resolve)) };
+  };
+  const until = async (ready) => {
+    const deadline = Date.now() + 5000;
+    while (!ready()) {
+      assert.ok(Date.now() < deadline, "verification did not reach the expected step");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  };
+  const first = verify();
+  let second;
+  try {
+    await until(() => read(dir, count) === "x");
+    const firstStatus = JSON.parse(read(dir, statusFile));
+    assert.strictEqual(firstStatus.verifyPid, first.pid);
+    second = verify();
+    await until(() => second.output().includes(`waiting for process ${first.pid}`));
+    await until(() => JSON.parse(read(dir, statusFile)).heartbeat !== firstStatus.heartbeat);
+    assert.strictEqual(read(dir, count), "x");
+  } finally {
+    write(dir, release, "");
+  }
+  for (const run of [first, second]) assert.strictEqual(await run.result, 0, run.output());
+  assert.match(second.output(), /gate\/check: reused result for tree/);
+  assert.strictEqual(read(dir, count), "x");
+  assert.strictEqual(claude.calls().length, 1);
+  assert.strictEqual(JSON.parse(read(dir, statusFile)).verifyPid, undefined);
 });
 
 test("green verification deduplicates checks and makes one structured alignment call", () => {
   const dir = gateRepo("");
-  write(dir, "gate.js", 'const fs = require("fs"); fs.appendFileSync("gate-count.txt", "x");');
+  const count = ".codex/autopilot/gate-count.txt";
+  write(dir, "gate.js", `require("fs").appendFileSync(${JSON.stringify(count)}, "x");`);
   write(dir, ".codex/verify.json", JSON.stringify({ checks: ["node gate.js", "node gate.js"] }));
   assert.strictEqual(step(dir, ["begin"]).status, 0);
-  write(dir, "gate-count.txt", "");
+  write(dir, count, "");
   assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
   write(dir, "src/label.js", "module.exports = 'right';\n");
   const claude = fakeClaude();
   const result = step(dir, ["verify", "1"], claude.env);
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
-  assert.strictEqual(read(dir, "gate-count.txt"), "x");
+  assert.strictEqual(read(dir, count), "x");
   const calls = claude.calls();
   assert.strictEqual(calls.length, 1);
   assert.ok(calls[0].args.includes("--json-schema"));
@@ -1198,6 +1442,19 @@ test("green verification deduplicates checks and makes one structured alignment 
   for (const file of ["phase-1.alignment.md", "phase-1.checks.log", "phase-1.diff"]) {
     assert.ok(fs.existsSync(path.join(dir, ".codex/verify/fix-label", file)), file);
   }
+
+  write(dir, ".codex/verify/fix-label/final-qa.md", "QA: PASS\n");
+  assert.strictEqual(step(dir, ["attest", "qa"]).status, 0);
+  for (let audit = 0; audit < 2; audit += 1) {
+    const checked = step(dir, ["audit"]);
+    assert.strictEqual(checked.status, 0, checked.stdout + checked.stderr);
+    assert.match(checked.stdout, /gate\/check: reused result for tree [0-9a-f]{7}/);
+    assert.strictEqual(read(dir, count), "x");
+    fs.unlinkSync(path.join(dir, ".codex/verify/fix-label/code-audit.json"));
+  }
+  write(dir, "src/label.js", "module.exports = 'better';\n");
+  assert.strictEqual(step(dir, ["verify", "1"], claude.env).status, 0);
+  assert.strictEqual(read(dir, count), "xx");
 });
 
 test("structured alignment verdict takes precedence over text and falls back for old clients", () => {
@@ -1397,6 +1654,8 @@ test("begin records who started the run, and a second begin names the owner and 
 
 test("begin takes over a left-behind run whose work is committed, and a refused close keeps the run's state", () => {
   const dir = gateRepo("");
+  // Model a left-behind run from an older installation without the Git hook.
+  fs.unlinkSync(path.resolve(dir, git(dir, "rev-parse", "--git-path", "hooks"), "pre-commit"));
   write(dir, ".codex/plans/other.md", gatePlan.replace("task: fix-label", "task: other"));
   assert.strictEqual(step(dir, ["begin"]).status, 0);
   const statusFile = ".codex/autopilot/status.json";

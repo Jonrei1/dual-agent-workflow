@@ -73,12 +73,15 @@ function treeExists(repoRoot, tree) {
 }
 
 // Tree of the current working tree, without touching the real index.
-function snapshot(repoRoot) {
-  const realIndex = path.resolve(repoRoot, gitOut(repoRoot, ["rev-parse", "--git-path", "index"]));
+function snapshot(repoRoot, { useWorktreeIndex = false } = {}) {
+  const gitEnv = { ...process.env };
+  // A pre-commit hook can inherit a temporary index for a partial commit.
+  if (useWorktreeIndex) delete gitEnv.GIT_INDEX_FILE;
+  const realIndex = path.resolve(repoRoot, gitOut(repoRoot, ["rev-parse", "--git-path", "index"], gitEnv));
   const tempIndex = `${realIndex}.snapshot-${process.pid}-${Date.now()}`;
   try {
     if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, tempIndex);
-    const env = { ...process.env, GIT_INDEX_FILE: tempIndex };
+    const env = { ...gitEnv, GIT_INDEX_FILE: tempIndex };
     const added = gitRun(repoRoot, ["add", "-A", "--", "."], env);
     if (added.status !== 0) throw new Error(`git add (snapshot) failed: ${added.stderr.trim()}`);
     const tree = gitOut(repoRoot, ["write-tree"], env);
@@ -87,6 +90,16 @@ function snapshot(repoRoot) {
   } finally {
     fs.rmSync(tempIndex, { force: true });
   }
+}
+
+function commitMatchesAudit(repoRoot, tree) {
+  // Git supplies the proposed index to the hook, including for --only and -a.
+  const args = ["diff", "--cached", "--no-renames", "--ignore-submodules=none", "--name-only", "-z"];
+  const staged = gitRun(repoRoot, args);
+  const different = gitRun(repoRoot, [...args, tree]);
+  if (staged.status !== 0 || different.status !== 0) throw new Error("Could not compare the proposed commit with the passing audit.");
+  const changed = new Set(staged.stdout.split("\0").filter(Boolean));
+  return !different.stdout.split("\0").some((file) => changed.has(file));
 }
 
 function headTree(repoRoot) {
@@ -134,9 +147,13 @@ function verifyConfig(repoRoot) {
 
 // sha256 of a file's contents, or "" when it doesn't exist. A run records these for the plan
 // and verify.json when it begins, so neither can be loosened mid-run to make a gate pass.
+function textHash(value) {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
 function fileHash(file) {
   try {
-    return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    return textHash(fs.readFileSync(file));
   } catch {
     return "";
   }
@@ -644,12 +661,15 @@ function outputLines(output) {
     });
 }
 
-// Lines of output that the baseline didn't have (counting repeats), in their original form.
+// New diagnostics, including repeats, with passing test results and reporter summaries ignored.
 function newFailureLines(output, baselineLines) {
   const counts = new Map();
   for (const line of baselineLines || []) counts.set(line, (counts.get(line) || 0) + 1);
   const added = [];
   for (const { raw, normal } of outputLines(output)) {
+    if (/^(?:[✔✓ℹ]\s|ok\s+\d+\b|PASS(?:\s|$))/.test(raw)) continue;
+    if (/^#\s+(?:Subtest:|(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\s+\d|time=\d)/.test(raw)
+        || /^(?:\d+\.\.\d+|---|\.\.\.|duration_ms:\s+\d+(?:\.\d+)?)$/.test(raw)) continue;
     const left = counts.get(normal) || 0;
     if (left > 0) counts.set(normal, left - 1);
     else added.push(raw);
@@ -679,7 +699,7 @@ async function recordBaseline(repoRoot, slug, commands, { tree = "", timeout, en
 }
 
 // A failed command against the baseline: { preexisting, newLines }. preexisting is true only
-// when the command already failed before the task and every line of its output did too.
+// when the command already failed before the task and produced no new diagnostics.
 function classifyFailure(baseline, cmd, output) {
   const before = baseline && baseline.commands && baseline.commands[cmd];
   if (!before) return { preexisting: false, newLines: [], known: false };
@@ -976,6 +996,7 @@ module.exports = {
   workflowPaths,
   readJsonFile,
   fileHash,
+  textHash,
   workflowMode,
   forMode,
   runCodex,
@@ -991,6 +1012,7 @@ module.exports = {
   taskVerifyDir,
   auditAuditor,
   auditMatches,
+  commitMatchesAudit,
   gateInputs,
   verifyConfig,
   frontmatter,
