@@ -36,6 +36,16 @@ Keep a flagged style only when the user's request, a reference design or the exi
 tokens call for it, and record the reason in the UI audit. Fake facts, controls that pretend to
 work and inaccessible UI are never exceptions.
 
+## Screen audit checklist
+Review the screen's captures and JSON at every planned viewport. Return PASS or findings with
+the element, viewport and evidence. Check for:
+
+- Text overlap, clipped text, text smaller than 12 px, stray scrollbars and page-level horizontal overflow.
+- Contrast below WCAG AA (4.5:1 for regular text and 3:1 for large text), plus missing control labels or focus indicators.
+- Neon accents, glow, decorative solid line bars and generic or saturated gradients.
+- Cards inside cards, emoji used as icons and filler copy.
+- Console errors and failed requests.
+
 ## Done means
 The rendered page was inspected at the plan's viewports (375 and 1280 px wide without a plan),
 after the last edit, and no item above remains without a recorded exception.

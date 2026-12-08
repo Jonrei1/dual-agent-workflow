@@ -54,7 +54,7 @@ For every task that changes app code (skip read-only questions, small self-conta
    - Run `node .codex/autopilot.js phase .codex/plans/<task>.md <N>`.
    - Implement that phase within its scope and provide its Hands off before moving on.
    - Run `node .codex/autopilot.js verify .codex/plans/<task>.md <N>`.
-     It runs gates and project checks on every phase, and the read-only alignment review once,
+     It runs affected tests and other project checks on every phase, and the read-only alignment review once,
      on the last phase, over the whole task diff. Plans with risk: high review each phase.
      Exit 0: go to the next phase. Exit 2: fix the listed new gate/check failures within
      scope, then verify again; leave baseline failures alone. Exit 3: read
@@ -69,6 +69,7 @@ For every task that changes app code (skip read-only questions, small self-conta
 4. Run `node .codex/autopilot.js close .codex/plans/<task>.md`. It runs graphify update . and
 <!-- only:dual -->
    marks the run done. Claude then builds the frontend and finishes the task.
+   The final audit runs the full suite and can reuse a passing full run for the same tree.
 5. End with: `Task <task> done. Claude is reviewing it.`
 <!-- /only -->
 <!-- only:codex -->

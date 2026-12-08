@@ -83,7 +83,7 @@ root=$(git rev-parse --show-toplevel) || exit 1
 exec node "$root/${COMMIT_GATE}" --git
 `;
 // Scripts the workflow owns: always the plugin's version, and removed once a later version drops them.
-const OWNED = ["codex/hooks/claude-verify.js", "codex/hooks/workflow-lib.js", "codex/hooks/claude-plan-gate.js", "codex/hooks/claude-completion-gate.js", "codex/hooks/claude-commit-gate.js", "codex/autopilot.js"];
+const OWNED = ["codex/hooks/claude-verify.js", "codex/hooks/workflow-lib.js", "codex/hooks/claude-plan-gate.js", "codex/hooks/claude-completion-gate.js", "codex/hooks/claude-commit-gate.js", "codex/hooks/ui-capture.js", "codex/autopilot.js"];
 const CODEX_RULES = ".codex/workflow/CODEX.md";
 // Claude's UI build command and anti-slop rule, owned like the scripts; not in a Codex-only project.
 const CLAUDE_OWNED = ["claude/commands/execute-ui-plan.md", "claude/rules/frontend-ai-slop.md"];
@@ -579,6 +579,7 @@ function localPaths(root) {
     ".codex/hooks/claude-plan-gate.js",
     ".codex/hooks/claude-completion-gate.js",
     ".codex/hooks/claude-commit-gate.js",
+    ".codex/hooks/ui-capture.js",
     ...(isTracked(root, ".codex/hooks.json") ? [] : [".codex/hooks.json"]),
     "CLAUDE.local.md",
     ".claude/settings.local.json",

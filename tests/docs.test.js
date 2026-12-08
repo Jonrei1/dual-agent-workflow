@@ -25,7 +25,7 @@ const upgradeSection = /^## Upgrading\n[\s\S]*?(?=^## |$(?![\s\S]))/m;
 const rules = (mode) => [forMode(read(path.join(templates, "CLAUDE.workflow.md")), mode), forMode(read(path.join(templates, "AGENTS.codex.md")), mode)];
 
 test("removed features and phantom skills are gone from code, templates and docs", () => {
-  const gone = /redesign-existing-projects|superpowers|ui-ux-pro-max|codex --search|codex-failed|band\.json|handoff[^\n]*--print|paste the handoff|impeccable|--shared|autopilot\.js run|--new-terminal|\bvitest\b/i;
+  const gone = /redesign-existing-projects|superpowers|ui-ux-pro-max|codex --search|codex-failed|band\.json|handoff[^\n]*--print|paste the handoff|impeccable|--shared|autopilot\.js run|--new-terminal/i;
   for (const file of shipped) {
     let text = read(file);
     if (file === docs[0]) text = text.replace(upgradeSection, "");
@@ -96,4 +96,20 @@ test("Claude's rules wire in the evidence the audit requires", () => {
   assert.match(codex, /Git pre-commit hook enforces the audit requirement/);
   assert.match(rules("claude")[0], /Before every git commit .*Prior approval never covers another commit/);
   assert.match(read(path.join(templates, "codex", "hooks", "claude-verify.js")), /\*\*Contract:\*\*/);
+});
+
+test("workflow rules require per-screen captures and Haiku reviews", () => {
+  for (const mode of ["claude", "dual"]) {
+    const [claude] = rules(mode);
+    for (const term of ["component state", "## UI audit", "ui-capture.js", "one Agent per screen", "`haiku`", "screenshots, JSON reports", "only the failed screens", "final-ui-audit.md"]) {
+      assert.ok(claude.includes(term), `${mode}: ${term}`);
+    }
+  }
+  const [, codex] = rules("dual");
+  assert.match(codex, /affected tests and other project checks/);
+  assert.match(codex, /final audit runs the full suite/);
+  const checklist = read(path.join(templates, "claude", "rules", "frontend-ai-slop.md")).split("## Screen audit checklist")[1];
+  for (const term of ["overlap", "clipped", "12 px", "scrollbars", "contrast", "glow", "solid line bars", "gradients", "Cards inside cards", "emoji", "filler copy", "failed requests"]) {
+    assert.ok(checklist.toLowerCase().includes(term.toLowerCase()), term);
+  }
 });

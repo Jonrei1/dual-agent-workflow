@@ -57,14 +57,15 @@ CLAUDE.local.md.
 ### Frontend (ui: yes, and any UI change)
 - Build it yourself, once, as the finished design, wired to the API. Build only what the plan lists; no new dependency, design system or image sourcing unless the plan asks.
 - Run /execute-ui-plan <plan>. .claude/rules/frontend-ai-slop.md is the quality bar. Use taste-skill (design-taste-frontend) only for public or marketing pages; app screens follow the existing components.
-- Audit once with Playwright against `## UI audit`: start the app with its Start command (stop it after), use mcp__playwright-headed__* to watch or mcp__playwright__* headless, and at each of the plan's viewports check every item plus layout breaks, overflow, console errors, failed requests and unlabeled controls.
-- Fix what fails, re-check, run the project checks, and write .codex/verify/<slug>/final-ui-audit.md: PASS/FAIL per item, screenshots, then `UI AUDIT: PASS | NEEDS REWORK | BLOCKED`.
+- List every changed page, route and component state under `## UI audit` Checks with a capture URL. Start the app, run `node .codex/hooks/ui-capture.js --url <url> [--url ...] --viewports <widths> --out .codex/verify/<slug>/ui` once for all screens, then stop the app. Use `--headed` when the plan requests it.
+- In one message, launch one Agent per screen with model `haiku`. Give each Agent only that screen's screenshots, JSON reports and the Screen audit checklist from `.claude/rules/frontend-ai-slop.md`. Ask for PASS or findings with the element and evidence.
+- Merge the findings, fix them and re-capture and re-review only the failed screens before writing .codex/verify/<slug>/final-ui-audit.md with PASS/FAIL per screen, evidence links and `UI AUDIT: PASS | NEEDS REWORK | BLOCKED`.
 <!-- only:dual -->
 - Fix frontend files only; a backend defect goes to Codex. Any frontend change needs this audit, whatever the plan's ui value. After a PASS, run `node .codex/autopilot.js attest <plan> ui`; a later frontend edit needs a new audit and attest.
 
 ### Finish
 - After all implementation and UI work, run one full /ponytail-review from the task baseline through the working tree. Fix Must findings, write .codex/verify/<slug>/final-qa.md ending `QA: PASS` or `QA: NEEDS REWORK`, then run `node .codex/autopilot.js attest <plan> qa`. Report Should and Nice findings.
-- Run `node .codex/autopilot.js audit <plan>` with run_in_background: true. Codex audits the backend diff only for plans with backend phases and risk: high or review: codex; its findings go back to Codex for up to two reworks. Otherwise the audit records your QA. Completion needs a current PASS.
+- Run `node .codex/autopilot.js audit <plan>` with run_in_background: true after QA and any required screen audit are attested. It runs or reuses the full suite. Codex audits the backend diff only for plans with backend phases and risk: high or review: codex; its findings go back to Codex for up to two reworks. Otherwise the audit records your QA. Completion needs a current PASS.
 - After the audit passes, use one AskUserQuestion to request approval for every phase commit on the task branch. List each commit's files and proposed message in order. The approval covers exactly those commits in that order.
 - Stop the approved sequence at the first commit failure. After all approved commits succeed, run `node .codex/autopilot.js finish <plan>` to switch off the workflow gates. The user merges the task branch.
 - close updates the graph; after direct code edits, run graphify update . once.

@@ -6,7 +6,10 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { execSync, spawnSync } = require("node:child_process");
+const { pathToFileURL } = require("node:url");
 const { setupPlaywright, resolveInstallation } = require("../skills/dual-agent-workflow/scripts/playwright");
+const uiCapture = path.join(__dirname, "..", "skills", "dual-agent-workflow", "templates", "codex", "hooks", "ui-capture.js");
 
 function fixture(options = {}) {
   const calls = [];
@@ -179,5 +182,85 @@ test("resolution uses the MCP dependency rather than another global Playwright v
   } finally {
     // Only this test's newly created directory is removed.
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ui-capture reports missing Playwright with exit 2", () => {
+  const prefix = fs.mkdtempSync(path.join(os.tmpdir(), "ccw-no-playwright-"));
+  const result = spawnSync(process.execPath, [uiCapture, "--url", "http://localhost/", "--viewports", "375", "--out", prefix], {
+    encoding: "utf8",
+    env: { ...process.env, npm_config_prefix: prefix },
+  });
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  assert.match(result.stderr, /requires the global @playwright\/mcp package and its matching Chromium/);
+});
+
+test("ui-capture writes full-page screenshots and per-screen findings for local fixtures", (t) => {
+  let installed;
+  try {
+    installed = resolveInstallation(execSync("npm root -g", { encoding: "utf8", windowsHide: true, timeout: 10000 }).trim());
+  } catch {
+    return t.skip("The global Playwright MCP package is unavailable");
+  }
+  if (!fs.existsSync(installed.browser)) return t.skip("Matching Chromium is unavailable");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccw-ui-capture-"));
+  const clean = path.join(dir, "clean.html");
+  const defects = path.join(dir, "defects.html");
+  const out = path.join(dir, "captures");
+  fs.writeFileSync(clean, "<!doctype html><meta charset=utf-8><title>Clean</title><main><h1>Account</h1><p>Update your profile.</p></main>");
+  fs.writeFileSync(defects, `<!doctype html><meta charset=utf-8><title>Defects</title>
+<style>
+body { margin: 0; min-height: 1100px; padding-top: 70px; color: #000; background: #fff }
+p { margin: 0 }
+#first, #second { position: absolute; width: 110px; height: 30px }
+#first { top: 10px; left: 10px }
+#second { top: 15px; left: 20px }
+#scroller { overflow: auto; width: 150px; height: 30px }
+#scroller > div { height: 90px }
+#faint { color: #aaa }
+#tiny { font-size: 10px }
+#clipped { width: 50px; white-space: nowrap; overflow: hidden }
+#glow { text-shadow: 0 0 12px #ff0099 }
+#gradient { height: 30px; background: linear-gradient(#ff0099, #ff6600) }
+#bar { width: 80vw; height: 3px; background: #ff0099 }
+#wide { width: calc(100vw + 20px); height: 10px }
+</style>
+<p id=first>Overlap first</p><p id=second>Overlap second</p>
+<div id=scroller><div>Nested scroll</div></div>
+<p id=faint>Low contrast text</p><p id=tiny>Tiny text</p>
+<p id=clipped>Clipped text without an ellipsis</p><p id=glow>Neon glow</p>
+<div id=gradient></div><div id=bar></div><div id=wide></div>
+<img src=missing.png alt="" width=20 height=20>
+<script>console.error("fixture console error")</script>`);
+  const result = spawnSync(process.execPath, [uiCapture, "--url", pathToFileURL(defects).href, "--url", pathToFileURL(clean).href,
+    "--viewports", "375,1280", "--out", out], { encoding: "utf8", timeout: 30000 });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.stdout.trim().split(/\r?\n/).length, 2);
+  const reports = fs.readdirSync(out).filter((file) => file.endsWith(".json"));
+  assert.equal(reports.length, 4);
+  for (const report of reports) {
+    const png = fs.readFileSync(path.join(out, report.replace(/\.json$/, ".png")));
+    assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+    const { url, viewport, findings } = JSON.parse(fs.readFileSync(path.join(out, report), "utf8"));
+    assert.match(report, new RegExp(`-${viewport.width}\\.json$`));
+    if (url === pathToFileURL(clean).href) {
+      assert.equal(png.readUInt32BE(16), viewport.width);
+      assert.deepEqual(Object.values(findings).flat(), []);
+      continue;
+    }
+    assert.equal(url, pathToFileURL(defects).href);
+    assert.equal(png.readUInt32BE(16), viewport.width + 20, "full-page width includes the horizontal overflow");
+    assert.ok(png.readUInt32BE(20) >= 1100, "full-page height");
+    assert.ok(findings.overlap.some((item) => item.element === "#first" && item.with === "#second"));
+    assert.ok(findings.scrollbars.some((item) => item.element === "#scroller" && item.vertical));
+    assert.ok(findings.scrollbars.some((item) => item.page && item.horizontal));
+    assert.ok(findings.contrast.some((item) => item.element === "#faint" && item.ratio < item.minimum));
+    assert.ok(findings.unreadableText.some((item) => item.element === "#tiny" && item.fontSize === 10));
+    assert.ok(findings.unreadableText.some((item) => item.element === "#clipped" && item.clipped));
+    assert.ok(findings.glow.some((item) => item.element === "#glow" && item.property === "textShadow"));
+    assert.ok(findings.glow.some((item) => item.element === "#gradient" && item.property === "backgroundImage"));
+    assert.ok(findings.solidBars.some((item) => item.element === "#bar"));
+    assert.ok(findings.consoleErrors.includes("fixture console error"));
+    assert.ok(findings.failedRequests.some((item) => item.url.endsWith("/missing.png")));
   }
 });

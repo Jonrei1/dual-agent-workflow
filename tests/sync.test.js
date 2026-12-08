@@ -45,7 +45,8 @@ test("install records the owned scripts in a manifest at the plugin's version", 
   const dir = tempProject();
   const manifest = JSON.parse(read(dir, ".codex/workflow-manifest.json"));
   assert.strictEqual(manifest.version, pluginVersion);
-  for (const file of [".codex/autopilot.js", ".codex/hooks/claude-verify.js", ".codex/hooks/workflow-lib.js", ".codex/workflow/CODEX.md"]) assert.ok(manifest.files.includes(file), file);
+  for (const file of [".codex/autopilot.js", ".codex/hooks/claude-verify.js", ".codex/hooks/workflow-lib.js", ".codex/hooks/ui-capture.js", ".codex/workflow/CODEX.md"]) assert.ok(manifest.files.includes(file), file);
+  assert.match(read(dir, ".git/info/exclude"), /^\.codex\/hooks\/ui-capture\.js$/m);
 });
 
 const preCommit = (dir) => path.resolve(dir, git(dir, "rev-parse", "--git-path", "hooks").stdout.trim(), "pre-commit");
@@ -147,6 +148,7 @@ test("sync replaces a stale autopilot, removes dropped scripts and updates the w
     manifest.files.push(".codex/old-script.js");
   });
   fs.writeFileSync(path.join(dir, ".codex", "autopilot.js"), "// STALE-MARKER\n");
+  fs.writeFileSync(path.join(dir, ".codex", "hooks", "ui-capture.js"), "// STALE-MARKER\n");
   fs.writeFileSync(path.join(dir, ".codex", "old-script.js"), "// dropped\n");
   fs.writeFileSync(path.join(dir, ".codex", "user-script.js"), "// not ours\n");
   fs.writeFileSync(path.join(dir, "CLAUDE.local.md"), read(dir, "CLAUDE.local.md").replace("## Workflow", "## Workflow\nSTALE LINE"));
@@ -155,6 +157,7 @@ test("sync replaces a stale autopilot, removes dropped scripts and updates the w
   assert.strictEqual(result.status, 0);
   assert.match(result.stdout, /updated/);
   assert.doesNotMatch(read(dir, ".codex/autopilot.js"), /STALE-MARKER/);
+  assert.match(read(dir, ".codex/hooks/ui-capture.js"), /fullPage: true/);
   assert.ok(!fs.existsSync(path.join(dir, ".codex", "old-script.js")));
   assert.ok(fs.existsSync(path.join(dir, ".codex", "user-script.js")));
   assert.doesNotMatch(read(dir, "CLAUDE.local.md"), /STALE LINE/);
