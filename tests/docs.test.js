@@ -109,7 +109,11 @@ test("workflow rules require per-screen captures and Haiku reviews", () => {
   assert.match(codex, /affected tests and other project checks/);
   assert.match(codex, /final audit runs the full suite/);
   const checklist = read(path.join(templates, "claude", "rules", "frontend-ai-slop.md")).split("## Screen audit checklist")[1];
-  for (const term of ["overlap", "clipped", "12 px", "scrollbars", "contrast", "glow", "solid line bars", "gradients", "Cards inside cards", "emoji", "filler copy", "failed requests"]) {
+  for (const term of [
+    "overlap", "clipped", "12 px", "scrollbars", "contrast", "glow", "solid line bars", "gradients",
+    "Cards inside cards", "emoji", "filler copy", "failed requests", "accent stripes", "accentBorders", "emojiIcons",
+    "nestedCards", "eyebrows", "record an exception with its reason", "Never PASS a screen with an unaddressed finding",
+  ]) {
     assert.ok(checklist.toLowerCase().includes(term.toLowerCase()), term);
   }
 });

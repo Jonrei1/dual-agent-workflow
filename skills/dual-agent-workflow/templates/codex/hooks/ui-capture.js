@@ -46,7 +46,10 @@ function screenName(href) {
 
 // Runs inside Chromium, where measurement uses the rendered DOM and computed CSS.
 function inspectPage() {
-  const findings = { overlap: [], scrollbars: [], contrast: [], unreadableText: [], glow: [], solidBars: [] };
+  const findings = {
+    overlap: [], scrollbars: [], contrast: [], unreadableText: [], glow: [], solidBars: [],
+    accentBorders: [], emojiIcons: [], nestedCards: [], eyebrows: [],
+  };
   const root = document.scrollingElement || document.documentElement;
   const viewport = { width: document.documentElement.clientWidth, height: window.innerHeight };
   const colorTokens = /\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\([^)]*\)|#[\da-f]{3,8}\b/gi;
@@ -111,11 +114,16 @@ function inspectPage() {
   }
 
   const textBoxes = [];
+  const cards = new Set();
+  const eyebrows = [];
+  const sides = ["Top", "Right", "Bottom", "Left"];
+  const emoji = /(?![©®™])\p{Extended_Pictographic}/u;
   for (const element of document.querySelectorAll("*")) {
     const box = element.getBoundingClientRect();
     if (!box.width || !box.height || !element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
     const style = getComputedStyle(element);
-    const text = [...element.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim());
+    const text = [...element.childNodes].filter((node) => node.nodeType === Node.TEXT_NODE)
+      .map((node) => node.textContent).join("").trim();
     const textControl = element.matches("textarea, input:not([type=hidden]):not([type=checkbox]):not([type=radio])")
       && (element.value || element.placeholder);
     if ((text || textControl) && box.width > 1 && box.height > 1) {
@@ -139,12 +147,42 @@ function inspectPage() {
     const vertical = ["auto", "scroll"].includes(style.overflowY) && element.scrollHeight > element.clientHeight + 1;
     if (element !== root && (horizontal || vertical)) record("scrollbars", element, { horizontal, vertical });
 
+    const accentCandidate = box.width >= 24 && box.height >= 24
+      && !element.matches("input, select, textarea, button, hr, td, th, [role=tab], [aria-selected=true], [aria-current], :focus");
+    if (accentCandidate) {
+      const stripes = new Map();
+      for (const [index, side] of sides.entries()) {
+        const width = Number.parseFloat(style[`border${side}Width`]);
+        const value = style[`border${side}Color`];
+        if (width <= 1 || !color(value)[3]) continue;
+        if (!stripes.has(value)) stripes.set(value, []);
+        stripes.get(value).push({ index, side, width, solid: style[`border${side}Style`] === "solid" });
+      }
+      for (const [value, borders] of stripes) {
+        const distance = borders.at(-1).index - borders[0].index;
+        if ((borders.length === 1 || (borders.length === 2 && (distance === 1 || distance === 3)))
+          && borders.every((border) => border.solid && border.width >= 2) && saturated(value)) {
+          record("accentBorders", element, {
+            sides: borders.map((border) => border.side), width: Math.max(...borders.map((border) => border.width)), color: value,
+          });
+        }
+      }
+    }
+
     for (const property of ["textShadow", "boxShadow"]) {
       for (const shadow of style[property].split(/,(?![^()]*\))/)) {
         const tokens = shadow.match(colorTokens) || [];
         const lengths = shadow.replace(colorTokens, "").match(/-?\d+(?:\.\d+)?px/g) || [];
         const blur = Number.parseFloat(lengths[2]);
         if (blur >= 8 && tokens.some((token) => saturated(token, true))) record("glow", element, { property, value: shadow.trim() });
+        if (accentCandidate && property === "boxShadow" && /\binset\b/.test(shadow) && blur === 0) {
+          const [x, y] = lengths.map(Number.parseFloat);
+          const stripeColor = tokens.find((token) => saturated(token));
+          if ((x === 0) !== (y === 0) && stripeColor) {
+            const side = x ? (x > 0 ? "Left" : "Right") : (y > 0 ? "Top" : "Bottom");
+            record("accentBorders", element, { sides: [side], width: Math.abs(x || y), color: stripeColor });
+          }
+        }
       }
     }
     const image = style.backgroundImage;
@@ -159,6 +197,38 @@ function inspectPage() {
       const fill = image === "none" && saturated(style.backgroundColor);
       if (fill || border) record("solidBars", element, { width: box.width, height: box.height, fill, border });
     }
+
+    const pictograph = text.match(emoji);
+    if (pictograph && (pictograph.index === 0 || (!element.matches("p")
+      && element.matches("button, a, [role=button], h1, h2, h3, h4, h5, h6, li, label, th, nav *")))) {
+      record("emojiIcons", element, { emoji: pictograph[0] });
+    }
+
+    const rounded = ["TopLeft", "TopRight", "BottomRight", "BottomLeft"].some((corner) =>
+      style[`border${corner}Radius`].split(" ").some((radius) => Number.parseFloat(radius) > 0));
+    if (rounded && color(style.backgroundColor)[3] && (style.boxShadow !== "none" || sides.some((side) =>
+      Number.parseFloat(style[`border${side}Width`]) > 0 && color(style[`border${side}Color`])[3]))) {
+      cards.add(element);
+      for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) {
+        if (cards.has(ancestor)) {
+          record("nestedCards", element, { ancestor: selector(ancestor) });
+          break;
+        }
+      }
+    }
+
+    const heading = element.nextElementSibling;
+    if (heading?.matches("h1, h2, h3") && heading.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+      const label = element.textContent.trim();
+      if (/\p{L}/u.test(label) && label.split(/\s+/).length <= 4
+        && (style.textTransform === "uppercase" || (/\p{Lu}/u.test(label) && label === label.toUpperCase()))
+        && Number.parseFloat(style.fontSize) < Number.parseFloat(getComputedStyle(heading).fontSize)) {
+        eyebrows.push({ element, label, heading });
+      }
+    }
+  }
+  if (eyebrows.length >= 2) {
+    for (const { element, label, heading } of eyebrows) record("eyebrows", element, { label, heading: selector(heading) });
   }
   if (root.scrollWidth > viewport.width + 1) record("scrollbars", root, { horizontal: true, page: true, scrollWidth: root.scrollWidth });
 

@@ -207,7 +207,16 @@ test("ui-capture writes full-page screenshots and per-screen findings for local 
   const clean = path.join(dir, "clean.html");
   const defects = path.join(dir, "defects.html");
   const out = path.join(dir, "captures");
-  fs.writeFileSync(clean, "<!doctype html><meta charset=utf-8><title>Clean</title><main><h1>Account</h1><p>Update your profile.</p></main>");
+  fs.writeFileSync(clean, `<!doctype html><meta charset=utf-8><title>Clean</title>
+<main>
+  <div>SETTINGS</div><h1>Account</h1>
+  <p>Update your profile 🎨 to personalize your account.</p>
+  <div role=tablist><div role=tab aria-selected=true style="padding: 8px; border-bottom: 4px solid #c06">Profile</div></div>
+  <hr>
+  <label>Display name <input style="height: 28px; border: 1px solid #444; border-left: 3px solid #c06"></label>
+  <button>About © ® ™ 1️⃣</button>
+  <div style="padding: 8px; border: 3px solid #c06">Uniform border</div>
+</main>`);
   fs.writeFileSync(defects, `<!doctype html><meta charset=utf-8><title>Defects</title>
 <style>
 body { margin: 0; min-height: 1100px; padding-top: 70px; color: #000; background: #fff }
@@ -224,12 +233,24 @@ p { margin: 0 }
 #gradient { height: 30px; background: linear-gradient(#ff0099, #ff6600) }
 #bar { width: 80vw; height: 3px; background: #ff0099 }
 #wide { width: calc(100vw + 20px); height: 10px }
+#stripe { padding: 8px; border-left: 4px solid #ff0099; border-radius: 8px }
+#corner-stripe { padding: 8px; border-top: 3px solid #ff0099; border-left: 3px solid #ff0099 }
+#inset-stripe { padding: 8px; box-shadow: inset -4px 0 0 #ff0099 }
+#outer, #inner { padding: 8px; border: 1px solid #444; border-radius: 8px; background: #fff }
+#eyebrow-two { text-transform: uppercase }
 </style>
 <p id=first>Overlap first</p><p id=second>Overlap second</p>
 <div id=scroller><div>Nested scroll</div></div>
 <p id=faint>Low contrast text</p><p id=tiny>Tiny text</p>
 <p id=clipped>Clipped text without an ellipsis</p><p id=glow>Neon glow</p>
 <div id=gradient></div><div id=bar></div><div id=wide></div>
+<div id=stripe>Decorative border</div>
+<div id=corner-stripe>Decorative corner border</div>
+<div id=inset-stripe>Decorative inset shadow</div>
+<button id=emoji>🚀 Launch</button>
+<div id=outer><div><div id=inner>Nested card</div></div></div>
+<div id=eyebrow-one>YOUR ACCOUNT</div><h2>Profile</h2>
+<div id=eyebrow-two>your preferences</div><h2>Notifications</h2>
 <img src=missing.png alt="" width=20 height=20>
 <script>console.error("fixture console error")</script>`);
   const result = spawnSync(process.execPath, [uiCapture, "--url", pathToFileURL(defects).href, "--url", pathToFileURL(clean).href,
@@ -260,6 +281,14 @@ p { margin: 0 }
     assert.ok(findings.glow.some((item) => item.element === "#glow" && item.property === "textShadow"));
     assert.ok(findings.glow.some((item) => item.element === "#gradient" && item.property === "backgroundImage"));
     assert.ok(findings.solidBars.some((item) => item.element === "#bar"));
+    assert.deepEqual(findings.accentBorders, [
+      { element: "#stripe", sides: ["Left"], width: 4, color: "rgb(255, 0, 153)" },
+      { element: "#corner-stripe", sides: ["Top", "Left"], width: 3, color: "rgb(255, 0, 153)" },
+      { element: "#inset-stripe", sides: ["Right"], width: 4, color: "rgb(255, 0, 153)" },
+    ]);
+    assert.deepEqual(findings.emojiIcons, [{ element: "#emoji", emoji: "🚀" }]);
+    assert.deepEqual(findings.nestedCards, [{ element: "#inner", ancestor: "#outer" }]);
+    assert.deepEqual(findings.eyebrows.map((item) => item.element), ["#eyebrow-one", "#eyebrow-two"]);
     assert.ok(findings.consoleErrors.includes("fixture console error"));
     assert.ok(findings.failedRequests.some((item) => item.url.endsWith("/missing.png")));
   }
