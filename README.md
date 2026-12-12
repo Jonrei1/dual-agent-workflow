@@ -160,14 +160,15 @@ flowchart TD
    - UI audits run headless unless `ui.headed` in `.codex/verify.json` (or the plan's `- Browser:`) says headed. Claude asks once if it is unset.
 2. **Plan validation**: the plan is saved to `.codex/plans/<task>.md` and checked with `autopilot.js check`. Phases are backend only; a phase may list shared types and frontend call sites under `**Contract:**` for type-only fixes.
 3. **Phase execution (Codex)**:
-   - `begin` records the task baseline. Running it again for the same task keeps that baseline.
+   - Before `begin`, Claude asks who runs tests and, on the default branch, whether to create `task/<slug>` or pass `--stay` to keep the current branch. Choose `--manual-tests` to run tests and checks yourself.
+   - Repeat `begin` keeps the original options and baseline. Manual testing skips the baseline, phase gates and final suite. Alignment, attestations, audit and commit checks still apply.
    - Claude queues each phase into your open Codex CLI (`codex queue --resume`) so you can watch. With no open session, or if the session can't be reached, Codex runs headlessly.
-   - Codex implements the phase; gates and project checks run locally. Frontend edits outside the phase's Contract fail the gate.
+   - Codex implements the phase. Autopilot runs gates and project checks locally by default. Frontend edits outside the phase's Contract fail the gate.
 4. **Alignment review**: headless Claude reviews the whole task diff on the last phase (each phase for high-risk plans). Rework goes back to Codex.
 5. **Frontend & UI audit (Claude)**: Claude builds the frontend, audits it with Playwright at the plan's viewports, then runs `autopilot.js attest <plan> ui`.
 6. **Final QA & audit**:
-   - Claude runs `/ponytail-review` over the full diff, records `QA: PASS` in `.codex/verify/<slug>/final-qa.md` and runs `autopilot.js attest <plan> qa`.
-   - `autopilot.js audit` reruns the checks. For plans with backend phases and `risk: high` or `review: codex`, Codex audits the backend diff; otherwise the audit records Claude's QA. Attestations are bound to the reviewed tree, so any later edit needs a new pass.
+   - Claude runs `/ponytail-review` over the full diff, records `QA: PASS` in `.codex/verify/<slug>/final-qa.md` and runs `autopilot.js attest <plan> qa`. With `--manual-tests`, Claude records what you ran and the result there.
+   - `autopilot.js audit` reruns the checks by default. For plans with backend phases and `risk: high` or `review: codex`, Codex audits the backend diff; otherwise the audit records Claude's QA. Attestations are bound to the reviewed tree, so any later edit needs a new pass.
 7. **Commits & finish**: after the audit passes, Claude proposes one commit per phase, each with your approval. Then `autopilot.js finish` archives the run, and a summary is written to `.codex/tasks/<date>-<task>.md`.
 
 ---

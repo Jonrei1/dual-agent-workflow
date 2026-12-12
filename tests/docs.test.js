@@ -117,3 +117,14 @@ test("workflow rules require per-screen captures and Haiku reviews", () => {
     assert.ok(checklist.toLowerCase().includes(term.toLowerCase()), term);
   }
 });
+
+test("begin options document the choices, manual QA evidence and commit branch", () => {
+  const [claude, codex] = rules("dual");
+  assert.match(claude, /Before begin, use AskUserQuestion.*--manual-tests.*default branch.*same question.*--stay/);
+  assert.match(claude, /--manual-tests.*record what the user ran and its result in final-qa\.md.*Never claim automated tests passed/);
+  for (const section of ["Finish", "Commits"]) {
+    assert.match(claude.split(`### ${section}\n`)[1].split("\n### ")[0], /task branch, or the current branch when the run used --stay/);
+  }
+  for (const text of [codex, read(docs[0])]) assert.match(text, /--stay[\s\S]*--manual-tests/);
+  assert.doesNotMatch(rules("claude")[0], /--stay|--manual-tests/);
+});

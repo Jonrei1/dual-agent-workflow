@@ -48,8 +48,8 @@ For every task that changes app code (skip read-only questions, small self-conta
 ### Full plan execution
 1. Run `node .codex/autopilot.js check .codex/plans/<task>.md`. Exit 1: report the problems.
 2. Run `node .codex/autopilot.js begin .codex/plans/<task>.md`. It snapshots the untouched tree
-   and records every gate/check as the failure baseline. For a task that already began, it keeps
-   that baseline. Report a failure and stop.
+   and records the failure baseline. Use `--stay` to keep the current branch and `--manual-tests`
+   if the user will run tests and checks manually. Repeat begin keeps the original baseline and options. Report a failure and stop.
 3. For each phase in document order (including intermediate ids such as 2.5):
    - Run `node .codex/autopilot.js phase .codex/plans/<task>.md <N>`.
    - Implement that phase within its scope and provide its Hands off before moving on.

@@ -25,14 +25,15 @@ CLAUDE.local.md.
 <!-- only:dual -->
 ### Plan
 - Route each plan by task type without asking, and tell the user the route in one line: backend, function or scraping work means Codex implements; UI-only means Claude implements; mixed means Codex builds the non-UI phases, then Claude the frontend.
-- Ask with AskUserQuestion only when the scope is unclear. Never ask who implements or for permission to hand off.
+- Use AskUserQuestion for scope when it is unclear. Never ask who implements or for permission to hand off.
 - Save the plan as .codex/plans/<slug>.md from _template.md, with the fewest phases that keep each diff reviewable (one is fine). Phases are backend only.
 - A phase may list shared types, DTOs and frontend call sites under `**Contract:**`. Codex may change those only for type-only fixes.
 - ui: yes: list the pages and components under `## Frontend (Claude)` with its `**Covers:**` ids. The last phase's Hands off is the API.
 - Scraping gates use saved fixtures, not live sites; Steps note robots.txt and site terms.
 - Run `node .codex/autopilot.js check .codex/plans/<slug>.md` and fix what it lists.
 - review: codex or risk: high: run `node .codex/autopilot.js review <plan>` with run_in_background: true. Assess the findings with the user, edit the plan, then check again.
-- Before any app edit, run `node .codex/autopilot.js begin <plan>`, also for UI-only plans. Running it again for the same task keeps the original baseline.
+- Before begin, use AskUserQuestion to ask whether autopilot should run tests or the user will run them manually (`--manual-tests`). On the default branch, ask in the same question whether to create task/SLUG or stay on the current branch (`--stay`).
+- Before any app edit, run `node .codex/autopilot.js begin <plan>` with the chosen flags, also for UI-only plans. Running it again for the same task keeps the original baseline and options.
 
 ### Handoff and wait
 - Run `node .codex/autopilot.js handoff <plan> --phase N` with run_in_background: true (timeout at least 150000 ms). It resumes the open Codex CLI so the user sees the work; with none open, Codex runs headlessly.
@@ -65,9 +66,10 @@ CLAUDE.local.md.
 
 ### Finish
 - After all implementation and UI work, run one full /ponytail-review from the task baseline through the working tree. Fix Must findings, write .codex/verify/<slug>/final-qa.md ending `QA: PASS` or `QA: NEEDS REWORK`, then run `node .codex/autopilot.js attest <plan> qa`. Report Should and Nice findings.
-- Run `node .codex/autopilot.js audit <plan>` with run_in_background: true after QA and any required screen audit are attested. It runs or reuses the full suite. Codex audits the backend diff only for plans with backend phases and risk: high or review: codex; its findings go back to Codex for up to two reworks. Otherwise the audit records your QA. Completion needs a current PASS.
-- After the audit passes, use one AskUserQuestion to request approval for every phase commit on the task branch. List each commit's files and proposed message in order. The approval covers exactly those commits in that order.
-- Stop the approved sequence at the first commit failure. After all approved commits succeed, run `node .codex/autopilot.js finish <plan>` to switch off the workflow gates. The user merges the task branch.
+- With `--manual-tests`, record what the user ran and its result in final-qa.md. Never claim automated tests passed.
+- Run `node .codex/autopilot.js audit <plan>` with run_in_background: true after QA and any required screen audit are attested. It runs or reuses the full suite unless the run used `--manual-tests`. Codex audits the backend diff only for plans with backend phases and risk: high or review: codex; its findings go back to Codex for up to two reworks. Otherwise the audit records your QA. Completion needs a current PASS.
+- After the audit passes, use one AskUserQuestion to request approval for every phase commit on the task branch, or the current branch when the run used --stay. List each commit's files and proposed message in order. The approval covers exactly those commits in that order.
+- Stop the approved sequence at the first commit failure. After all approved commits succeed, run `node .codex/autopilot.js finish <plan>` to switch off the workflow gates. The user merges the task branch if one was used.
 - close updates the graph; after direct code edits, run graphify update . once.
 <!-- /only -->
 <!-- only:claude -->
@@ -79,7 +81,7 @@ CLAUDE.local.md.
 
 ### Commits
 <!-- only:dual -->
-- Use the approved sequence in Finish for phase commits. Before any retry or commit outside that sequence, show the files, diff summary and proposed message and wait for explicit approval through AskUserQuestion.
+- Use the approved sequence in Finish for phase commits on the task branch, or the current branch when the run used --stay. Before any retry or commit outside that sequence, show the files, diff summary and proposed message and wait for explicit approval through AskUserQuestion.
 <!-- /only -->
 <!-- only:claude -->
 - Before every git commit (phase, frontend, QA fix or retry), show the files, diff summary and proposed message; ask with AskUserQuestion and wait for explicit approval. Prior approval never covers another commit.

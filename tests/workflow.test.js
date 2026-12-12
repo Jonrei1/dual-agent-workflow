@@ -833,6 +833,25 @@ test("begin reuses a task branch from the remote default and leaves other branch
   assert.strictEqual(begin(), "feature/existing");
 });
 
+test("begin --stay preserves the default branch and repeat begin keeps its options", () => {
+  const dir = gateRepo("");
+  git(dir, "symbolic-ref", "HEAD", "refs/heads/main");
+  const status = () => JSON.parse(read(dir, ".codex/autopilot/status.json"));
+  const result = step(dir, ["begin", "--stay"]);
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  assert.strictEqual(git(dir, "branch", "--show-current"), "main");
+  const started = status();
+  assert.strictEqual(started.branch, "main");
+  assert.strictEqual(started.stay, true);
+  assert.strictEqual(started.manualTests, false);
+  const again = step(dir, ["begin", "--manual-tests"]);
+  assert.strictEqual(again.status, 0, again.stdout + again.stderr);
+  assert.match(again.stdout, /original options \(stay: true, manualTests: false\)/);
+  assert.strictEqual(status().startTree, started.startTree);
+  assert.strictEqual(status().stay, true);
+  assert.strictEqual(status().manualTests, false);
+});
+
 test("Claude's commit gate requires a current audit on a non-default branch", () => {
   const dir = gateRepo("");
   git(dir, "symbolic-ref", "HEAD", "refs/heads/main");
@@ -896,7 +915,11 @@ test("Claude's commit gate requires a current audit on a non-default branch", ()
   write(dir, auditFile, JSON.stringify(audit));
   git(dir, "switch", "main");
   assert.match(hook().permissionDecisionReason, /Switch to a task branch/);
-  git(dir, "switch", started.branch);
+  write(dir, statusFile, JSON.stringify({ ...started, branch: "main", stay: true }));
+  assert.strictEqual(hook(), undefined);
+  write(dir, auditFile, JSON.stringify({ ...audit, configHash: "outdated" }));
+  assert.match(hook().permissionDecisionReason, /passing audit is stale/);
+  write(dir, auditFile, JSON.stringify(audit));
   write(dir, "src/label.js", "exports.label = 'changed after audit';\n");
   assert.match(hook().permissionDecisionReason, /working tree changed/);
 });
@@ -1218,6 +1241,47 @@ test("begin records a baseline, and a gate failing only with those errors doesn'
   assert.match(result.stdout, /VERDICT: PASS/);
   const status = JSON.parse(read(dir, ".codex/autopilot/status.json"));
   assert.deepStrictEqual(status.phases["1"].preexisting, ["node gate.js"]);
+});
+
+test("begin --manual-tests skips the baseline and commands while alignment and audit still run", () => {
+  const dir = gateRepo("", highRiskGatePlan);
+  const marker = ".codex/autopilot/gate-ran";
+  write(dir, "gate.js", `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran"); process.exit(1);\n`);
+  write(dir, ".codex/verify.json", JSON.stringify({ checks: ["node gate.js --check"] }));
+  const baseline = lib.baselinePath(dir, "fix-label");
+  write(dir, path.relative(dir, baseline), "{}");
+  const status = () => JSON.parse(read(dir, ".codex/autopilot/status.json"));
+  const begun = step(dir, ["begin", "--manual-tests"]);
+  assert.strictEqual(begun.status, 0, begun.stdout + begun.stderr);
+  assert.match(begun.stdout, /baseline: off \(manual tests\)/);
+  assert.strictEqual(status().manualTests, true);
+  assert.strictEqual(status().stay, false);
+  assert.ok(!fs.existsSync(baseline));
+  const again = step(dir, ["begin"]);
+  assert.strictEqual(again.status, 0, again.stdout + again.stderr);
+  assert.match(again.stdout, /original options \(stay: false, manualTests: true\)/);
+  assert.strictEqual(status().manualTests, true);
+
+  assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
+  write(dir, "src/label.js", "module.exports = 'right';\n");
+  const claude = fakeClaude();
+  const verified = step(dir, ["verify", "1"], claude.env);
+  assert.strictEqual(verified.status, 0, verified.stdout + verified.stderr);
+  assert.match(verified.stdout, /gate\/check: skipped \(manual tests; the user runs them\)/);
+  assert.match(verified.stdout, /VERDICT: PASS/);
+  assert.strictEqual(status().phases["1"].checks, "manual");
+  assert.match(claude.calls()[0].prompt, /Gate\/check result: Tests were not run by autopilot\. The user runs them manually\./);
+
+  const codex = fakeCodex({ threads: [liveThread(liveId, dir)], audit: { verdict: "PASS", findings: [] } });
+  const audited = step(dir, ["audit"], { ...codex.env, CCW_WAIT_POLL_MS: "10" });
+  assert.strictEqual(audited.status, 0, audited.stdout + audited.stderr);
+  assert.match(audited.stdout, /gate\/check: skipped \(manual tests; the user runs them\)/);
+  assert.match(audited.stdout, /CODE AUDIT: PASS/);
+  const prompt = read(dir, ".codex/verify/fix-label/code-audit-request.md");
+  assert.match(prompt, /Tests were not run by autopilot\. The user runs them manually\./);
+  assert.doesNotMatch(prompt, /Checks already ran/);
+  assert.strictEqual(status().checked, undefined);
+  assert.ok(!fs.existsSync(path.join(dir, marker)));
 });
 
 for (const cmd of ["npm run test", "npm run-script test"]) test(`baseline normalizes a failing ${cmd} check so verify reports it as preexisting`, () => {

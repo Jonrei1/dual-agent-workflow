@@ -55,7 +55,7 @@ function denial(event) {
   const auditCommand = `node .codex/autopilot.js audit ${planArg}`;
   const deny = (reason) => `${reason} Run ${auditCommand} before requesting commit approval.`;
   const branch = lib.currentBranch(root);
-  if (!branch || lib.isDefaultBranch(root, branch)) return deny(`Switch to a task branch before committing ${status.slug}.`);
+  if (!branch || (!status.stay && lib.isDefaultBranch(root, branch))) return deny(`Switch to a task branch before committing ${status.slug}.`);
   const audit = lib.readJsonFile(path.join(lib.taskVerifyDir(root, status.slug), "code-audit.json"));
   if (audit?.verdict !== "PASS") return deny("The task needs a passing final code audit.");
   const tree = lib.snapshot(root, { useWorktreeIndex: gitMode });

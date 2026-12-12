@@ -12,7 +12,7 @@
 //   node .codex/autopilot.js handoff .codex/plans/<slug>.md      use the open Codex CLI, or headless fallback [--phase N] [--continue]
 //                                                                 [--thread <id>]
 //   node .codex/autopilot.js wait    .codex/plans/<slug>.md      block until the run is done, stuck or failed
-//   node .codex/autopilot.js begin   .codex/plans/<slug>.md      start snapshot, status "running"
+//   node .codex/autopilot.js begin   .codex/plans/<slug>.md      start snapshot [--stay] [--manual-tests]
 //   node .codex/autopilot.js review  .codex/plans/<slug>.md      read-only Codex plan review before handoff
 //   node .codex/autopilot.js attest  .codex/plans/<slug>.md qa|ui  bind a PASS in final-qa.md / final-ui-audit.md to the current tree
 //   node .codex/autopilot.js audit   .codex/plans/<slug>.md      final audit [--retry]
@@ -199,6 +199,10 @@ function normalizeCommand(cmd) {
 // before the task started (the baseline `begin` recorded). Result: { ok, preexisting } or
 // { ok: false, gate, summary }.
 async function runGates(phase, { full, signal }) {
+  if (status.manualTests) {
+    log("gate/check: skipped (manual tests; the user runs them)");
+    return { ok: true, preexisting: [], manual: true };
+  }
   const commands = [...new Set([...phase.gates, ...lib.detectChecks(repoRoot)].map(normalizeCommand))];
   const tree = snapshot();
   const inputs = gateInputs();
@@ -251,7 +255,10 @@ function gateResult(results, baseline, narrowed) {
   return { ok: true, preexisting };
 }
 
+const manualTestNote = "Tests were not run by autopilot. The user runs them manually.";
+
 function gateNoteFor(phase, preexisting = []) {
+  if (status.manualTests) return manualTestNote;
   const note = `gates and project checks passed (run by autopilot): ${phase.gates.join(" && ")}`;
   return preexisting.length
     ? `${note}. Except: ${preexisting.map((gate) => `\`${gate}\``).join(", ")} still fail, but only with errors that were already in the repo before the task started (not caused by this phase; don't flag them)`
@@ -263,12 +270,14 @@ async function verify(phase, phaseBase, preexisting, signal) {
   const plan = readPlan();
   const once = plan.meta.risk !== "high";
   if (once && plan.phases.at(-1).id !== phase.id) {
-    log(`verify: phase ${phase.id} passes on gates and checks; the alignment review runs once, on the last phase`);
-    setStatus({ phases: { ...(status.phases || {}), [phase.id]: { verdict: "PASS", alignment: "deferred", checks: "pass", preexisting } } });
+    const gateStatus = status.manualTests ? "uses manual tests" : "passes on gates and checks";
+    log(`verify: phase ${phase.id} ${gateStatus}; the alignment review runs once, on the last phase`);
+    setStatus({ phases: { ...(status.phases || {}), [phase.id]: { verdict: "PASS", alignment: "deferred", checks: status.manualTests ? "manual" : "pass", preexisting } } });
     return true;
   }
   const base = once && lib.treeExists(repoRoot, status.startTree) ? status.startTree : phaseBase;
-  log(`verify: phase ${phase.id} (alignment after green gates and checks${base === phaseBase ? "" : ", over the whole task"})`);
+  const alignmentStep = status.manualTests ? "alignment with manual tests" : "alignment after green gates and checks";
+  log(`verify: phase ${phase.id} (${alignmentStep}${base === phaseBase ? "" : ", over the whole task"})`);
   const gateNote = gateNoteFor(phase, preexisting);
   try {
     await execFileAsync(process.execPath, [verifyScript, "--run", "--base", base, "--plan", planRel, "--phase", phase.id, "--gate", gateNote], {
@@ -282,9 +291,10 @@ async function verify(phase, phaseBase, preexisting, signal) {
   const state = readJson(taskFile("state.json")) || {};
   const verdict = state.lastVerdict || "none";
   if (verdict === "NOT RUN") throw new Stop("failed", `the alignment review didn't start; see ${taskFileRel("last.log")}`);
-  log(`verdict: ${verdict} (alignment ${state.lastAlignment || "?"}, checks ${state.lastChecks || "?"}; see ${taskFileRel("alignment.md")})`);
+  const checks = status.manualTests ? "manual" : state.lastChecks;
+  log(`verdict: ${verdict} (alignment ${state.lastAlignment || "?"}, checks ${checks || "?"}; see ${taskFileRel("alignment.md")})`);
   const phases = { ...(status.phases || {}) };
-  phases[phase.id] = { verdict, alignment: state.lastAlignment, checks: state.lastChecks, preexisting, reports: `${state.lastReports || ""}/phase-${phase.id}.*` };
+  phases[phase.id] = { verdict, alignment: state.lastAlignment, checks, preexisting, reports: `${state.lastReports || ""}/phase-${phase.id}.*` };
   setStatus({ phases });
   return verdict === "PASS";
 }
@@ -479,7 +489,8 @@ async function finishAudit(plan, useCodex, auditor, { current, head, index, inpu
     if (diff.status !== 0) throw new Stop("failed", `Could not build the backend audit diff: ${diff.error?.message || diff.stderr}`);
     fs.writeFileSync(taskFile("task.diff"), diff.stdout);
     setStatus({ auditAttempts: (status.auditAttempts || 0) + 1 });
-    reviewed = await runCodeAudit(`Audit the backend implementation against ${planRel}. Read the plan, ${taskFileRel("task.diff")} and relevant backend source files. The diff covers all backend phases, including committed work, and excludes pre-existing user changes. Frontend work belongs to Claude and is out of scope. Do not edit files, commit or run commands that modify the project. Report only concrete defects with file:line evidence and failing scenarios, including security, correctness and missing risky tests. Assign every finding to Codex. No style findings. All findings require fixes; return PASS only with no findings. Checks already ran. Baseline failures: ${gate.preexisting.join(", ") || "none"}.`);
+    const gateNote = gate.manual ? manualTestNote : `Checks already ran. Baseline failures: ${gate.preexisting.join(", ") || "none"}.`;
+    reviewed = await runCodeAudit(`Audit the backend implementation against ${planRel}. Read the plan, ${taskFileRel("task.diff")} and relevant backend source files. The diff covers all backend phases, including committed work, and excludes pre-existing user changes. Frontend work belongs to Claude and is out of scope. Do not edit files, commit or run commands that modify the project. Report only concrete defects with file:line evidence and failing scenarios, including security, correctness and missing risky tests. Assign every finding to Codex. No style findings. All findings require fixes; return PASS only with no findings. ${gateNote}`);
   }
   const unchanged = snapshot() === current && lib.gitOut(repoRoot, ["rev-parse", "--verify", "HEAD"]) === head && lib.gitOut(repoRoot, ["diff", "--cached", "--binary"]) === index
     && Object.entries(gateInputs()).every(([key, hash]) => inputs[key] === hash);
@@ -518,7 +529,8 @@ function printChecklist(plan) {
 
 function usage() {
   console.error(`usage:
-  node .codex/autopilot.js check|review|begin|close|finish .codex/plans/<slug>.md
+  node .codex/autopilot.js check|review|close|finish .codex/plans/<slug>.md
+  node .codex/autopilot.js begin .codex/plans/<slug>.md [--stay] [--manual-tests]
   node .codex/autopilot.js attest .codex/plans/<slug>.md qa|ui
   node .codex/autopilot.js audit .codex/plans/<slug>.md [--retry]
   node .codex/autopilot.js handoff .codex/plans/<slug>.md [--phase N | --continue] [--thread <id>]
@@ -918,9 +930,9 @@ function stopRun(reason) {
 // Runs every gate and check once on the untouched starting tree, so later failures that
 // were already there don't block the run. "baseline": false in .codex/verify.json skips it.
 async function recordBaseline(plan, tree) {
-  if (lib.verifyConfig(repoRoot).baseline === false) {
+  if (status.manualTests || lib.verifyConfig(repoRoot).baseline === false) {
     fs.rmSync(lib.baselinePath(repoRoot, slug), { force: true });
-    log("baseline: off (verify.json)");
+    log(`baseline: off (${status.manualTests ? "manual tests" : "verify.json"})`);
     return;
   }
   const commands = [...new Set([...plan.phases.flatMap((phase) => phase.gates), ...lib.detectChecks(repoRoot)].map(normalizeCommand))];
@@ -952,7 +964,7 @@ async function cmdBegin() {
   if (status.slug === slug && lib.runStates.includes(status.state) && lib.treeExists(repoRoot, status.startTree)) {
     assertPlanValid(readPlan());
     setStatus({ inputs: gateInputs() });
-    log(`begin: ${planRel} already has its baseline (${status.startTree.slice(0, 7)}); kept it and accepted the current plan and verify.json. New gates or checks get no baseline credit.`);
+    log(`begin: ${planRel} kept its starting snapshot (${status.startTree.slice(0, 7)}) and original options (stay: ${Boolean(status.stay)}, manualTests: ${Boolean(status.manualTests)}); accepted the current plan and verify.json. New gates or checks get no baseline credit.`);
     console.log(`Baseline kept. Continue with: node .codex/autopilot.js ${status.phase ? `verify ${planRel} ${status.phase}` : `handoff ${planRel}`}`);
     return;
   }
@@ -965,8 +977,10 @@ async function cmdBegin() {
   }
   const plan = readPlan();
   assertPlanValid(plan);
+  const stay = flags.has("--stay");
+  const manualTests = flags.has("--manual-tests");
   let branch = lib.currentBranch(repoRoot);
-  if (lib.isDefaultBranch(repoRoot, branch)) {
+  if (!stay && lib.isDefaultBranch(repoRoot, branch)) {
     const taskBranch = `task/${slug}`;
     const exists = lib.gitOut(repoRoot, ["show-ref", "--verify", `refs/heads/${taskBranch}`]);
     const switched = run("git", ["switch", ...(exists ? [taskBranch] : ["-c", taskBranch])]);
@@ -975,7 +989,7 @@ async function cmdBegin() {
   }
   const start = snapshot();
   status = {};
-  setStatus({ slug, plan: planRel, branch, owner: currentOwner(), state: "running", reason: "", phase: "", step: "begin", attempt: 0, startTree: start, phases: {}, inputs: gateInputs(), startedAt: new Date().toISOString() });
+  setStatus({ slug, plan: planRel, branch, stay, manualTests, owner: currentOwner(), state: "running", reason: "", phase: "", step: "begin", attempt: 0, startTree: start, phases: {}, inputs: gateInputs(), startedAt: new Date().toISOString() });
   log(`=== autopilot start (Codex-driven): ${planRel}`);
   if (lib.changedFiles(repoRoot, lib.headTree(repoRoot) || start, start).length) {
     log("note: the working tree already had uncommitted changes; they're part of the starting snapshot and won't be reviewed");
