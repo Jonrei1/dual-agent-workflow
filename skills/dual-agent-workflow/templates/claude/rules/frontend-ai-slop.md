@@ -39,7 +39,7 @@ work and inaccessible UI are never exceptions.
 
 ## Screen audit checklist
 Review the screen's captures and JSON at every planned viewport. Return PASS or findings with
-the element, viewport and evidence. Fix every JSON finding or record an exception with its reason. Never PASS a screen with an unaddressed finding. Check for:
+the element, viewport and evidence. Fix every JSON finding or record an exception with its reason. Never PASS a screen with an unaddressed finding. Ignore development badges such as the Next.js button, but report an error overlay. Check for:
 
 - Text overlap (`overlap`), clipped text or text smaller than 12 px (`unreadableText`), and stray scrollbars or page-level horizontal overflow (`scrollbars`).
 - Contrast below WCAG AA (`contrast`, 4.5:1 for regular text and 3:1 for large text), plus missing control labels or focus indicators.

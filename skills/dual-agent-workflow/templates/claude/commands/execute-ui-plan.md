@@ -33,17 +33,22 @@ verified results. A proposal, mockup or audit alone is not done.
    target files and neighbours. If feasible, screenshot the current screens first.
 2. **Build.** Implement every item in source, wired to real routes, handlers and data, with
    loading, empty, error and success states, semantic controls, keyboard use, visible focus and
-   reduced motion. A blocked item gets a concrete blocker; finish the rest.
+   reduced motion. Make visuals look better. Get there through layout, hierarchy, spacing and
+   complete states with the project's own components, never through decoration the anti-slop rule
+   bans. A blocked item gets a concrete blocker; finish the rest.
 3. **Remove slop.** Check the rendered result against `.claude/rules/frontend-ai-slop.md` and fix
    each hit in the screens you touched. Record any exception and its reason.
-4. **Run locally.** Run lint, type-check, tests and build. Start the app with its Start command on
-   localhost. Use mcp__playwright-headed__* when the browser is headed (the plan's `- Browser:`,
-   else verify.json `ui.headed`), otherwise mcp__playwright__*. At each of the plan's viewports
-   (375 and 1280 wide without a plan), check overflow, clipped or unreadable text, broken assets,
-   console errors, failed requests, focus, keyboard use and unlabeled controls. Fix and repeat steps 3-4.
-   Stop the app after.
-5. **Evidence.** Save screenshots to `.codex/verify/<slug>/` (`frontend-latest` without a plan)
-   and write `final-ui-audit.md` there: PASS/FAIL per `## UI audit` item and per slop item,
+4. **Run locally.** Run lint and type-check. Run tests and build here only when no autopilot audit
+   follows, since that audit runs the full suite. Start the app with its Start command on localhost.
+   Capture every changed screen and state once with `node .codex/hooks/ui-capture.js` at the plan's
+   viewports (375 and 1280 wide without a plan), and review the captures as CLAUDE.local.md
+   Frontend describes. They cover layout, text, contrast, console errors and failed requests.
+   Use Playwright MCP only for what a capture can't show: focus, keyboard use and interactions.
+   Pick mcp__playwright-headed__* when the browser is headed (the plan's `- Browser:`, else
+   verify.json `ui.headed`), otherwise mcp__playwright__*. Fix, then re-capture and re-check only the
+   failed screens. Stop the app and delete temporary build folders after.
+5. **Evidence.** Keep the captures in `.codex/verify/<slug>/ui` (`frontend-latest/ui` without a plan)
+   and write `final-ui-audit.md` in the folder above it: PASS/FAIL per `## UI audit` item and per slop item,
    exceptions, URLs, commands run, then `UI AUDIT: PASS | NEEDS REWORK | BLOCKED`.
 6. **Reconcile.** Check each plan item: implemented, rendered, slop-checked, verified. Then follow
    the project's workflow rules (CLAUDE.local.md): in a Claude + Codex project with a plan that ran

@@ -128,3 +128,19 @@ test("begin options document the choices, manual QA evidence and commit branch",
   for (const text of [codex, read(docs[0])]) assert.match(text, /--stay[\s\S]*--manual-tests/);
   assert.doesNotMatch(rules("claude")[0], /--stay|--manual-tests/);
 });
+
+test("rules keep the token and rework savings: small UI reviews, MUST-only audits, long waits", () => {
+  for (const mode of ["claude", "dual"]) {
+    const [claude] = rules(mode);
+    assert.match(claude, /Review 1 or 2 captured screens yourself\. For 3 or more, launch one Agent per screen/);
+    assert.match(claude, /stop the app and delete temporary build folders/);
+  }
+  const [claude, codex] = rules("dual");
+  assert.match(claude, /MUST findings go back to Codex.*SHOULD findings don't block/);
+  assert.match(claude, /any open SHOULD findings\. The approval covers/);
+  assert.match(codex, /fix the MUST findings in code-audit\.md and leave SHOULD findings alone/);
+  for (const mode of ["dual", "codex"]) assert.match(rules(mode)[1], /`yield_time_ms` 55000[\s\S]*Never check sooner/);
+  const command = read(path.join(templates, "claude", "commands", "execute-ui-plan.md"));
+  assert.match(command, /Make visuals look better\./);
+  assert.match(command, /ui-capture\.js/);
+});

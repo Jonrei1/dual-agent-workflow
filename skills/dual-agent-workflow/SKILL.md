@@ -76,6 +76,7 @@ tracked file. Stale-script removal is limited to .codex/*.js, .codex/hooks/*.js 
 | codex/autopilot.js | .codex/autopilot.js | Copy the driver |
 | codex/hooks/*.js | .codex/hooks/ | Copy the alignment runner, library and Claude hooks |
 | codex/hooks.json | .codex/hooks.json | --codex-only: merge the SessionStart rules hook when untracked |
+| codex/config.toml | .codex/config.toml | Send Codex approval requests to its automatic reviewer and compact chats at 120,000 tokens; create if missing, refresh while unedited, never edit the user's own file; not in --claude-only |
 | plans/_template.md | .codex/plans/_template.md | Create if missing; refresh while unedited |
 
 In .claude/settings.local.json (not in --codex-only) setup adds an ExitPlanMode reminder and
@@ -105,7 +106,8 @@ false runs everything serially.
 | go.mod | go vet ./..., go build ./..., go test ./... |
 | Python project markers | ruff, mypy and pytest when their configuration exists |
 
-The plan's gates join these checks, deduplicated and compared against the begin baseline.
+The plan's gates join these checks and are compared against the begin baseline. A gate that runs
+the same local tool and arguments as a package script (`npx eslint` and `"lint": "eslint"`) runs once.
 New failures return to Codex without a model call. The alignment review is read-only, uses
 structured verdicts and caps at 20 turns. High-risk plans and alignment.riskPaths use the risk
 model (Opus by default). Other verify.json keys: parallelChecks, baseline, alignment, ui
@@ -128,7 +130,7 @@ All commands are `node .codex/autopilot.js <command> PLAN`.
 | stop --reason TEXT | Record an explicit stuck outcome |
 | close | Graph update, then done |
 | attest qa\|ui | Bind the PASS in final-qa.md or final-ui-audit.md to the current tree |
-| audit [--retry] [--thread ID] | Final audit (dual mode): reruns checks, needs current attestations; Codex audits the backend for risk: high or review: codex |
+| audit [--retry] [--thread ID] | Final audit (dual mode): runs the full checks or reuses a passing full run, needs current attestations; Codex audits the backend for risk: high or review: codex, and only MUST findings block |
 | finish | Archive the run after its commits; the gates switch off |
 
 Exit codes: 0 pass/done/paused, 1 failed, 2 gate/check failure, 3 rework, 4 stuck, 6 wait timeout.
@@ -142,6 +144,8 @@ Exit codes: 0 pass/done/paused, 1 failed, 2 gate/check failure, 3 rework, 4 stuc
 - "Newer than this plugin": update the plugin; setup and sync never downgrade a project.
 - "Changed after the run began": the plan or verify.json was edited; run begin again to accept it.
 - Another run is active: finish or stop it, or use a git worktree for the second task.
+- Codex keeps asking for approval: trust the project in Codex, start a new chat and check
+  .codex/config.toml. The IDE panel's own permission choice applies to a chat that is already open.
 - Codex dispatch errors: read the queue and execution logs. A failed queue falls back to
   headless Codex only when the session is idle or closed, so no phase runs twice.
 - Failed or stuck: read status, logs and .codex/verify/<task>/alignment.md, fix the blocker,

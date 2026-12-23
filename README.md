@@ -83,6 +83,7 @@ Setup inspects your project (Node, Python, Go, Rust) and detects build, lint and
 2. **Open Codex CLI**: run `/hooks` in Codex and trust the workflow and ponytail hooks.
 3. **Build the code graph**: run `/graphify .` in Claude Code.
 4. **Keep Codex open**: leave a Codex session open in the repository; Claude queues work into it so you can watch.
+5. **Approvals**: setup adds a local `.codex/config.toml` that sends Codex's approval requests to its automatic reviewer (**Approve for me**) instead of to you. The sandbox stays on. It applies once you trust the project in Codex. The same file compacts a Codex chat at 120,000 tokens, because every call resends the whole chat. A config file you already have is kept, and setup prints the two approval lines to add.
 
 ---
 
@@ -129,10 +130,10 @@ flowchart TD
     end
 
     paused -->|Last phase| front["Claude builds the frontend"]
-    front --> uiAudit["Playwright UI audit, attest ui"]
+    front --> uiAudit["UI audit from screen captures,<br/>attest ui"]
     uiAudit --> qa["Final QA: /ponytail-review, attest qa"]
     qa --> finalAudit["autopilot audit:<br/>Claude's QA, or Codex backend audit"]
-    finalAudit --> commits["One commit per phase,<br/>each with your approval"]
+    finalAudit --> commits["One commit per phase,<br/>all approved in one question"]
     commits --> finish["finish, then task summary"]
 ```
 
@@ -165,11 +166,13 @@ flowchart TD
    - Claude queues each phase into your open Codex CLI (`codex queue --resume`) so you can watch. With no open session, or if the session can't be reached, Codex runs headlessly.
    - Codex implements the phase. Autopilot runs gates and project checks locally by default. Frontend edits outside the phase's Contract fail the gate.
 4. **Alignment review**: headless Claude reviews the whole task diff on the last phase (each phase for high-risk plans). Rework goes back to Codex.
-5. **Frontend & UI audit (Claude)**: Claude builds the frontend, audits it with Playwright at the plan's viewports, then runs `autopilot.js attest <plan> ui`.
+5. **Frontend & UI audit (Claude)**: Claude builds the frontend and captures every changed screen with `ui-capture.js` at the plan's viewports. Claude reviews one or two screens itself; for three or more, one Haiku agent reviews each screen. Playwright MCP covers focus, keyboard and interaction checks. Claude then runs `autopilot.js attest <plan> ui`.
 6. **Final QA & audit**:
    - Claude runs `/ponytail-review` over the full diff, records `QA: PASS` in `.codex/verify/<slug>/final-qa.md` and runs `autopilot.js attest <plan> qa`. With `--manual-tests`, Claude records what you ran and the result there.
-   - `autopilot.js audit` reruns the checks by default. For plans with backend phases and `risk: high` or `review: codex`, Codex audits the backend diff; otherwise the audit records Claude's QA. Attestations are bound to the reviewed tree, so any later edit needs a new pass.
-7. **Commits & finish**: after the audit passes, Claude proposes one commit per phase, each with your approval. Then `autopilot.js finish` archives the run, and a summary is written to `.codex/tasks/<date>-<task>.md`.
+   - `autopilot.js audit` runs the full checks, or reuses a passing full run of the same code. For plans with backend phases and `risk: high` or `review: codex`, Codex audits the backend diff; otherwise the audit records Claude's QA.
+   - Only MUST findings (defects that realistic use or an attacker can trigger) block the task and go back to Codex. SHOULD findings are listed for you. Later rounds check the earlier findings and what changed since.
+   - Attestations are bound to the reviewed tree, so any later edit needs a new pass.
+7. **Commits & finish**: after the audit passes, Claude asks once to approve all phase commits, listing each commit's files and message and any open SHOULD findings. Then `autopilot.js finish` archives the run, and a summary is written to `.codex/tasks/<date>-<task>.md`.
 
 ---
 
@@ -199,7 +202,7 @@ Configure checks and verification in `.codex/verify.json`:
 }
 ```
 
-- `checks`: commands run during phase verification (`[]` disables project checks).
+- `checks`: commands run during phase verification (`[]` disables project checks). A plan gate that runs the same command as a check, such as `npx eslint` and a `lint` script that is `eslint`, runs once.
 - `parallelChecks`: set to `false` if test runners conflict when run concurrently.
 - `baseline`: set to `false` to make every failure block, even ones that existed before the task.
 - `alignment.riskPaths`: globs that switch the alignment review to the risk model.
@@ -215,7 +218,7 @@ node .codex/hooks/claude-verify.js --print-checks
 
 ## Cost of a Run
 
-- **Dual-agent mode**: one headless Claude alignment call per task with backend phases, or one per phase for high-risk plans, plus any reworks. Only plans with backend phases and `risk: high` or `review: codex` add a final Codex audit. Claude runs the UI audit in your interactive session.
+- **Dual-agent mode**: one headless Claude alignment call per task with backend phases, or one per phase for high-risk plans, plus any reworks. Only plans with backend phases and `risk: high` or `review: codex` add a final Codex audit. Claude runs the UI audit in your interactive session, with one Haiku agent per screen when three or more screens changed.
 - **Single-agent modes**:
   - `--codex-only`: one read-only `codex exec` alignment call on the final phase, or one per phase for high-risk plans, plus any reworks.
   - `--claude-only`: no headless verification calls.
@@ -237,6 +240,8 @@ node .codex/hooks/claude-verify.js --print-checks
 | Problem | Solution |
 |---|---|
 | **Codex does not receive work** | Check the saved workflow mode; run setup with `--dual --project-only` to restore both agents, then restart Claude. Open sessions in the repo or a subfolder are found automatically; otherwise Codex runs headlessly. Inspect the queue log for resume errors. |
+| **Codex keeps asking for approval** | Trust the project in Codex and start a new chat. If `.codex/config.toml` is your own file, add `approval_policy = "on-request"` and `approvals_reviewer = "auto_review"` at its top. In the IDE panel, choose **Approve for me** if the chat still asks. |
+| **Codex uses its allowance too fast** | Start a new Codex chat for each task; long chats cost more on every call. If `.codex/config.toml` is your own file, add `model_auto_compact_token_limit = 120000`. Check `service_tier` in `~/.codex/config.toml`: Fast mode uses more of the allowance on most plans. |
 | **Playwright browser missing** | Run `/dual-agent-workflow:setup --yes --tools-only`. |
 | **Headed browser fails to open on Linux** | Make sure a display server runs (`DISPLAY` or `WAYLAND_DISPLAY`), or set `"headed": false`. |
 | **Checks fail concurrently** | Set `"parallelChecks": false`. |

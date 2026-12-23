@@ -61,9 +61,13 @@ Only when `ui: yes`. What Claude builds after the backend phases pass: pages, co
 **Covers:** A1
 
 Keep it small: the fewest backend phases that keep each diff reviewable (one is fine).
+Project checks (lint, types, build and tests, where the project has them) already run after every
+phase, so a gate names only what proves this phase, such as its own test file.
 <!-- /only -->
 <!-- only:codex -->
 Keep it small: the fewest phases that keep each diff reviewable (one is fine).
+Project checks (lint, types, build and tests, where the project has them) already run after every
+phase, so a gate names only what proves this phase, such as its own test file.
 <!-- /only -->
 
 ## Phase 1: <title>
@@ -77,7 +81,7 @@ Keep it small: the fewest phases that keep each diff reviewable (one is fine).
 **Done when:** <what is true when this phase is finished>
 **Hands off:** <what phase 2 relies on: files, exports, API shapes, data>
 **Gate (must pass):**
-- `<runnable command, e.g. npx tsc --noEmit>`
+- `<runnable command, e.g. npx vitest run src/lib/labels.test.ts>`
 <!-- only:dual,claude -->
 **Suggested commit (Claude proposes after PASS; requires approval):** `<type>(<slug>): <summary>`
 <!-- /only -->

@@ -22,6 +22,7 @@ frontend), check, review and ask the user before every commit. Read only the fil
 - Never stash or push.
 <!-- /only -->
 - If a step is wrong or impossible, stop and report it; do not silently diverge.
+- When finished, stop background jobs you started and delete temporary files you created.
 - Never edit the plan or .codex/verify.json during a run: a change stops it.
 - Smallest change that solves the phase (`$ponytail:ponytail` when installed): reuse existing code;
   add no dependency, config option or abstraction the Steps don't call for; give new non-trivial logic one small test.
@@ -88,8 +89,9 @@ Between phases, stop only for the commit approval. If scope, credentials, tools,
 a dependency or any other problem blocks execution, run
 `node .codex/autopilot.js stop .codex/plans/<task>.md --reason "<what blocks it>"`
 before ending your turn. Never leave an active run with no outcome.
-Verify may take several minutes and needs network access; allow a 30-minute
-command timeout. The helper owns snapshots, gates, project checks and graph updates.
+Verify may take up to 30 minutes and needs network access. Wait for it, and for any other long
+command, in the longest steps the tool allows: `yield_time_ms` 55000 for a running script cell,
+300000 for an empty `write_stdin`. Never check sooner: every check resends the whole chat. The helper owns snapshots, gates, project checks and graph updates.
 When asked to Continue, read .codex/autopilot/status.json, rerun the stopped step and continue.
 
 <!-- only:dual -->
@@ -102,14 +104,10 @@ On the last phase's PASS, run close and handle its exit codes as above.
 
 ### Final code audit
 Autopilot requests a read-only Codex audit only for plans with backend phases and risk: high or
-review: codex. Review the supplied backend diff, including committed changes, and assign every
-finding to Codex. Return the requested verdict and evidence in the terminal. Do not edit files or call audit recursively.
-
-### Plan review
-`autopilot.js review` runs it read-only before handoff. Do not edit or reorder the plan or app code.
-Return findings with phase, problem, file/graph evidence and proposed fix. Check missing
-files/dependents, test gates, acceptance clarity, Hands off interfaces and risky ordering.
-Propose intermediate phases without renumbering. Return APPROVE or CHANGES NEEDED in the requested schema.
+review: codex. Follow the request's scope, severities and schema. A MUST finding is a defect that
+realistic use or an attacker can trigger, and it blocks the task. Everything else is SHOULD.
+On rework, fix the MUST findings in code-audit.md and leave SHOULD findings alone.
+Do not edit files during an audit or call audit recursively.
 <!-- /only -->
 <!-- only:codex -->
 ### Phase checkpoints

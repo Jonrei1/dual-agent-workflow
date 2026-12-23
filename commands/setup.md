@@ -31,6 +31,10 @@ Set up the Claude + Codex workflow in the current project.
      and `.codex/workflow/CODEX.md` are hidden through `.git/info/exclude`, and each developer
      sets up their own clone.
    - Explain that a step reported as "tracked by git, left unchanged" is expected.
+   - Explain `.codex/config.toml` (not in `--claude-only`): Codex's automatic reviewer handles its
+     approval requests in this project, the sandbox stays on, and long chats are compacted at
+     120,000 tokens to save allowance. If the installer kept the
+     user's own file, pass on the two lines it printed.
    - Mention any stale files it removed. Later plugin updates sync the project (and its git
      worktrees) automatically through the plugin's SessionStart hook.
 4. Read the detected checks it printed. If they're wrong or empty, propose a
