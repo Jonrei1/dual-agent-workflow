@@ -1,6 +1,6 @@
 {
   "name": "dual-agent-workflow",
-  "version": "5.2.0",
+  "version": "5.2.1",
   "description": "Claude + Codex as one team, or either one alone (--claude-only, --codex-only). Claude plans, reviews and builds the frontend; Codex builds the backend, functions and scraping in the open CLI (headless fallback). Local gates, checks and a final audit run before every approved commit. Installs the agent CLIs, Playwright, graphify and the ponytail, taste-skill and caveman plugins. Local only: never edits tracked files.",
   "author": {
     "name": "Jonrei",
