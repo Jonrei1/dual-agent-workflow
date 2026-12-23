@@ -54,7 +54,7 @@ Set up the Claude + Codex workflow in the current project.
      Claude twice: `playwright` (headless) and `playwright-headed` (a visible window). Claude
      builds every frontend itself and audits it headless unless `ui.headed` in
      `.codex/verify.json` says otherwise. Existing registrations are kept. Restart Claude and
-     check `/mcp`.
+     check `/mcp`. Project setup lets Claude use both servers and `ui-capture.js` without asking.
    - ponytail (senior dev and QA), taste-skill (public and marketing pages) and caveman (terse
      replies) are installed as user-scope plugins for each agent in use, and graphify's skill
      per agent. Claude also gets /execute-ui-plan and the `.claude/rules/frontend-ai-slop.md`

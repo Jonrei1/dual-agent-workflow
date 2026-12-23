@@ -115,6 +115,19 @@ test("Claude-only setup does not hide the user's own Codex config from git", () 
   assert.match(git(dir, "status", "--porcelain", "-uall").stdout, /\.codex\/config\.toml/);
 });
 
+test("sync lets Claude use Playwright without asking and keeps the user's own permissions", () => {
+  const dir = tempProject();
+  const file = path.join(dir, ".claude", "settings.local.json");
+  const settings = JSON.parse(fs.readFileSync(file, "utf8"));
+  const rules = settings.permissions.allow;
+  assert.ok(rules.includes("mcp__playwright") && rules.includes("mcp__playwright-headed"));
+  settings.permissions = { allow: ["Bash(npm test)"], deny: ["Read(.env)"] };
+  fs.writeFileSync(file, JSON.stringify(settings));
+  editManifest(dir, (manifest) => (manifest.version = "5.1.0"));
+  assert.strictEqual(installerRun(dir, ["--sync"]).status, 0);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, "utf8")).permissions, { allow: ["Bash(npm test)", ...rules], deny: ["Read(.env)"] });
+});
+
 const preCommit = (dir) => path.resolve(dir, git(dir, "rev-parse", "--git-path", "hooks").stdout.trim(), "pre-commit");
 
 test("dual mode installs and refreshes the executable Git hook and single-agent modes remove it", () => {
@@ -426,7 +439,7 @@ test("JSON files saved with a UTF-8 BOM (Windows PowerShell) still merge", () =>
   const result = installerRun(dir, ["--sync"]);
   assert.doesNotMatch(result.stdout, /isn't valid JSON/);
   const merged = JSON.parse(fs.readFileSync(settings, "utf8"));
-  assert.deepStrictEqual(merged.permissions.allow, ["Bash(npm test)"]);
+  assert.strictEqual(merged.permissions.allow[0], "Bash(npm test)");
   assert.ok(merged.hooks.PostToolUse.some((group) => group.matcher === "ExitPlanMode"));
 });
 

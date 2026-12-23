@@ -519,6 +519,14 @@ function graphifyGuards(graphify) {
 }
 const guardKind = (command) => (graphifyGuard.test(command) ? String(command).replace(/^.*hook-guard\s+(\w+).*$/s, "$1") : "");
 
+// The UI audit makes many browser calls; without these rules Claude asks before each one.
+const BROWSER_RULES = [
+  "mcp__playwright",
+  "mcp__playwright-headed",
+  "Bash(node .codex/hooks/ui-capture.js:*)",
+  "PowerShell(node .codex/hooks/ui-capture.js:*)",
+];
+
 // Claude Code: a PostToolUse hook on ExitPlanMode that reminds Claude how this plan is run, and
 // the graphify guards. settings.local.json is per-user, so teammates never see it. The plan hook
 // runs .codex/hooks/claude-plan-gate.js, so it is only wired up when that script is ours: a
@@ -537,6 +545,12 @@ function mergeClaudeSettings(root, graphify, guards, mode) {
   }
   config.hooks = config.hooks || {};
   const added = [];
+  const allowed = config.permissions?.allow || [];
+  const rules = BROWSER_RULES.filter((rule) => !allowed.includes(rule));
+  if (rules.length) {
+    config.permissions = { ...config.permissions, allow: [...allowed, ...rules] };
+    added.push("the Playwright permissions");
+  }
   const commitCommand = "node -e \"require(require('path').join(process.env.CLAUDE_PROJECT_DIR||process.cwd(),'.codex','hooks','claude-commit-gate.js'))\"";
   const beforePre = config.hooks.PreToolUse || [];
   const commitEnabled = mode === "dual" && !isTracked(root, ".codex/hooks/claude-commit-gate.js");

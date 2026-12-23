@@ -81,7 +81,8 @@ tracked file. Stale-script removal is limited to .codex/*.js, .codex/hooks/*.js 
 
 In .claude/settings.local.json (not in --codex-only) setup adds an ExitPlanMode reminder and
 graphify's search/read guard hooks, and in dual mode the commit gate and the SessionStart/Stop
-completion check. The gates apply only while an autopilot run exists; `autopilot.js finish`
+completion check. It also allows both Playwright servers and ui-capture.js, so Claude audits screens
+without asking. The gates apply only while an autopilot run exists; `autopilot.js finish`
 archives it.
 
 ### Left for you

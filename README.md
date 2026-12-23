@@ -83,7 +83,7 @@ Setup inspects your project (Node, Python, Go, Rust) and detects build, lint and
 2. **Open Codex CLI**: run `/hooks` in Codex and trust the workflow and ponytail hooks.
 3. **Build the code graph**: run `/graphify .` in Claude Code.
 4. **Keep Codex open**: leave a Codex session open in the repository; Claude queues work into it so you can watch.
-5. **Approvals**: setup adds a local `.codex/config.toml` that sends Codex's approval requests to its automatic reviewer (**Approve for me**) instead of to you. The sandbox stays on. It applies once you trust the project in Codex. The same file compacts a Codex chat at 120,000 tokens, because every call resends the whole chat. A config file you already have is kept, and setup prints the two approval lines to add.
+5. **Approvals**: setup adds a local `.codex/config.toml` that sends Codex's approval requests to its automatic reviewer (**Approve for me**) instead of to you. The sandbox stays on. It applies once you trust the project in Codex. The same file compacts a Codex chat at 120,000 tokens, because every call resends the whole chat. A config file you already have is kept, and setup prints the two approval lines to add. Claude may use every Playwright browser tool and `ui-capture.js` without asking; to be asked again, add `mcp__playwright` and `mcp__playwright-headed` under `permissions.ask` in `.claude/settings.local.json`.
 
 ---
 
