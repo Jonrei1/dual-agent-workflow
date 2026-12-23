@@ -12,15 +12,16 @@ const { spawnSync } = require("node:child_process");
 const installer = path.join(__dirname, "..", "skills", "dual-agent-workflow", "scripts", "install.js");
 const plain = ["--project-only", "--skip-graphify"];
 const pluginVersion = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")).version;
+const codexConfig = ".codex/config.toml";
 
 function installerRun(cwd, args, env = {}) {
   return spawnSync(process.execPath, [installer, ...args], { cwd, encoding: "utf8", env: { ...process.env, ...env } });
 }
 
-function tempProject() {
+function tempProject(...args) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccw-sync-"));
   spawnSync("git", ["init", "-q"], { cwd: dir });
-  assert.strictEqual(installerRun(dir, plain).status, 0);
+  assert.strictEqual(installerRun(dir, [...plain, ...args]).status, 0);
   return dir;
 }
 
@@ -47,6 +48,71 @@ test("install records the owned scripts in a manifest at the plugin's version", 
   assert.strictEqual(manifest.version, pluginVersion);
   for (const file of [".codex/autopilot.js", ".codex/hooks/claude-verify.js", ".codex/hooks/workflow-lib.js", ".codex/hooks/ui-capture.js", ".codex/workflow/CODEX.md"]) assert.ok(manifest.files.includes(file), file);
   assert.match(read(dir, ".git/info/exclude"), /^\.codex\/hooks\/ui-capture\.js$/m);
+  const config = read(dir, codexConfig);
+  assert.deepStrictEqual(config.split(/\r?\n/).filter((line) => line && !line.startsWith("#")), [
+    'approval_policy = "on-request"',
+    'approvals_reviewer = "auto_review"',
+    "model_auto_compact_token_limit = 120000",
+  ]);
+  assert.strictEqual(manifest.managed[codexConfig], sha(config));
+  assert.ok(!manifest.files.includes(codexConfig));
+});
+
+test("sync adds Codex approval config to older projects and refreshes an unedited version", () => {
+  const dir = tempProject();
+  const file = path.join(dir, codexConfig);
+  const template = read(dir, codexConfig);
+  fs.unlinkSync(file);
+  editManifest(dir, (manifest) => {
+    manifest.version = "4.0.0";
+    delete manifest.managed[codexConfig];
+  });
+  const exclude = path.join(dir, ".git/info/exclude");
+  fs.writeFileSync(exclude, fs.readFileSync(exclude, "utf8").replace(/^\.codex\/config\.toml\r?\n/m, ""));
+  const added = installerRun(dir, ["--sync"]);
+  assert.strictEqual(added.status, 0, added.stderr);
+  assert.match(added.stdout, /updated .*\.codex\/config\.toml/);
+  assert.strictEqual(read(dir, codexConfig), template);
+  assert.match(read(dir, ".git/info/exclude"), /^\.codex\/config\.toml$/m);
+
+  const older = '# Older managed template\napprovals_reviewer = "auto_review"\n';
+  fs.writeFileSync(file, older);
+  editManifest(dir, (manifest) => (manifest.managed[codexConfig] = sha(older)));
+  assert.match(installerRun(dir, ["--sync"]).stdout, /updated .*\.codex\/config\.toml/);
+  assert.strictEqual(read(dir, codexConfig), template);
+  assert.strictEqual(JSON.parse(read(dir, ".codex/workflow-manifest.json")).managed[codexConfig], sha(template));
+  assert.strictEqual(gitStatus(dir), "");
+});
+
+test("sync and switching to Claude-only keep an edited managed Codex config", () => {
+  const dir = tempProject();
+  const wanted = read(dir, codexConfig);
+  const edited = `\uFEFF${wanted}`;
+  fs.writeFileSync(path.join(dir, codexConfig), edited);
+  assert.strictEqual(installerRun(dir, ["--sync"]).stdout, "");
+  assert.strictEqual(read(dir, codexConfig), edited);
+  assert.strictEqual(JSON.parse(read(dir, ".codex/workflow-manifest.json")).managed[codexConfig], sha(wanted));
+  assert.strictEqual(installerRun(dir, [...plain, "--claude-only"]).status, 0);
+  assert.strictEqual(read(dir, codexConfig), edited);
+});
+
+test("sync leaves an unowned Codex config in place and prints the suggested settings", () => {
+  const dir = tempProject();
+  const custom = 'approval_policy = "never"\n';
+  fs.writeFileSync(path.join(dir, codexConfig), custom);
+  editManifest(dir, (manifest) => delete manifest.managed[codexConfig]);
+  const result = installerRun(dir, ["--sync"]);
+  assert.strictEqual(result.status, 0, result.stderr);
+  assert.match(result.stdout, /\.codex\/config\.toml was kept[\s\S]*approval_policy = "on-request"\r?\n  approvals_reviewer = "auto_review"/);
+  assert.strictEqual(read(dir, codexConfig), custom);
+});
+
+test("Claude-only setup does not hide the user's own Codex config from git", () => {
+  const dir = tempProject("--claude-only");
+  assert.doesNotMatch(read(dir, ".git/info/exclude"), /config\.toml/);
+  fs.mkdirSync(path.join(dir, ".codex"), { recursive: true });
+  fs.writeFileSync(path.join(dir, codexConfig), 'model = "mine"\n');
+  assert.match(git(dir, "status", "--porcelain", "-uall").stdout, /\.codex\/config\.toml/);
 });
 
 const preCommit = (dir) => path.resolve(dir, git(dir, "rev-parse", "--git-path", "hooks").stdout.trim(), "pre-commit");

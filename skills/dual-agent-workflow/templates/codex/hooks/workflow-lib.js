@@ -460,6 +460,7 @@ function claudeArgs(repoRoot, { model, effort, allowed, denied = [], jsonSchema,
     "--output-format", "json",
     "--no-session-persistence",
     "--strict-mcp-config",
+    "--settings", '{"disableAllHooks":true}',
     "--tools", builtinTools(allowed).join(","),
   ];
   if (jsonSchema) args.push("--json-schema", JSON.stringify(jsonSchema));
@@ -546,7 +547,8 @@ function runShellAsync(repoRoot, cmd, { timeout, env, signal } = {}) {
     };
     if (signal?.aborted) return abort();
     try {
-      child = spawn(cmd, { cwd: repoRoot, shell: true, detached: !isWindows, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], ...(env ? { env } : {}) });
+      const cwd = isWindows ? repoRoot.replace(/^[a-z](?=:)/, (drive) => drive.toUpperCase()) : repoRoot;
+      child = spawn(cmd, { cwd, shell: true, detached: !isWindows, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], ...(env ? { env } : {}) });
     } catch (error) {
       finish(false, error.message);
       return;
@@ -577,12 +579,17 @@ function killTree(pid) {
 // untouched starting tree. A failure later counts only if its output has lines the
 // baseline didn't, so errors that were already in the repo don't block the run.
 
+function nodePackageManager(repoRoot) {
+  const has = (name) => fs.existsSync(path.join(repoRoot, name));
+  return has("pnpm-lock.yaml") ? "pnpm" : has("yarn.lock") ? "yarn" : has("bun.lock") || has("bun.lockb") ? "bun" : "npm";
+}
+
 function nodeChecks(repoRoot) {
   const has = (name) => fs.existsSync(path.join(repoRoot, name));
   const pkg = readJsonFile(path.join(repoRoot, "package.json"));
   if (!pkg) return [];
   const scripts = pkg.scripts || {};
-  const pm = has("pnpm-lock.yaml") ? "pnpm" : has("yarn.lock") ? "yarn" : has("bun.lock") || has("bun.lockb") ? "bun" : "npm";
+  const pm = nodePackageManager(repoRoot);
   const run = { npm: "npm run", pnpm: "pnpm", yarn: "yarn", bun: "bun run" }[pm];
   const exec = { npm: "npx", pnpm: "pnpm exec", yarn: "yarn", bun: "bunx" }[pm];
 
@@ -627,6 +634,60 @@ function detectChecks(repoRoot) {
     ...(has("go.mod") ? ["go vet ./...", "go build ./...", "go test ./..."] : []),
     ...pythonChecks(repoRoot),
   ];
+}
+
+function normalizeCommand(cmd) {
+  return cmd.trim().replace(/^npm (?:run|run-script) test$/, "npm test");
+}
+
+function checkCommands(repoRoot, gates, aliases) {
+  const scripts = readJsonFile(path.join(repoRoot, "package.json"))?.scripts || {};
+  const pm = nodePackageManager(repoRoot);
+  const scriptForm = {
+    npm: /^npm run ([\w:.-]+)$/,
+    pnpm: /^pnpm (?:run )?([\w:.-]+)$/,
+    yarn: /^yarn (?:run )?([\w:.-]+)$/,
+    bun: /^bun run ([\w:.-]+)$/,
+  }[pm];
+  const runnerForm = { npm: /^npx /, pnpm: /^pnpm exec /, yarn: /^yarn (?:exec )?/, bun: /^bunx / }[pm];
+  const unsafe = /[;&|<>()`$%!\\\r\n]/;
+  const describe = (cmd) => {
+    if (unsafe.test(cmd)) return { cmd };
+    const script = pm === "npm" && cmd === "npm test" ? "test" : scriptForm.exec(cmd)?.[1];
+    if (script && Object.hasOwn(scripts, script)) {
+      const body = scripts[script];
+      if (typeof body !== "string" || unsafe.test(body) ||
+          Object.hasOwn(scripts, `pre${script}`) || Object.hasOwn(scripts, `post${script}`)) return { cmd };
+      const tool = /^([\w][\w.-]*)(?=\s|$)/.exec(body)?.[1];
+      if (!tool) return { cmd };
+      const bin = path.join(repoRoot, "node_modules", ".bin", tool);
+      if (fs.statSync(bin, { throwIfNoEntry: false })?.isFile()) return { cmd, scriptBody: body };
+    } else if (runnerForm.test(cmd)) {
+      const body = cmd.replace(runnerForm, "");
+      const tool = body.split(/\s/, 1)[0];
+      if (pm !== "yarn" || cmd.startsWith("yarn exec ") || (tool !== "run" && tool !== "exec" && !Object.hasOwn(scripts, tool))) {
+        return { cmd, runnerBody: body };
+      }
+    }
+    return { cmd };
+  };
+  const match = (entry, list) => list.find((other) => entry.cmd === other.cmd ||
+    (entry.scriptBody !== undefined && entry.scriptBody === other.runnerBody) ||
+    (entry.runnerBody !== undefined && entry.runnerBody === other.scriptBody));
+  const checks = [];
+  for (const cmd of detectChecks(repoRoot)) {
+    const entry = describe(normalizeCommand(cmd));
+    if (!match(entry, checks)) checks.push(entry);
+  }
+  const uniqueGates = new Set();
+  for (const gate of gates) {
+    const entry = describe(normalizeCommand(gate));
+    const replaced = match(entry, checks);
+    // Keep the plan's gate order: a later gate may need an earlier build.
+    uniqueGates.add(replaced?.cmd ?? entry.cmd);
+    if (replaced && replaced.cmd !== entry.cmd) aliases?.set(entry.cmd, replaced.cmd);
+  }
+  return [...new Set([...uniqueGates, ...checks.map(({ cmd }) => cmd)])];
 }
 
 const testPatterns = {
@@ -788,13 +849,14 @@ function readBaseline(repoRoot, slug) {
 }
 
 // Runs the commands on the current tree and saves the result as the task's baseline.
-async function recordBaseline(repoRoot, slug, commands, { tree = "", timeout, env } = {}) {
+async function recordBaseline(repoRoot, slug, commands, { tree = "", timeout, env, aliases = [] } = {}) {
   const unique = [...new Set(commands.filter(Boolean))];
   const results = await runCommandsAsync(repoRoot, unique, { timeout, env });
   const baseline = { tree, recorded: new Date().toISOString(), commands: {} };
   for (const result of results) {
     baseline.commands[result.cmd] = { ok: result.ok, status: result.status, lines: result.ok ? [] : diagnosticLines(result.output) };
   }
+  for (const [gate, cmd] of aliases) baseline.commands[gate] = baseline.commands[cmd];
   fs.mkdirSync(path.dirname(baselinePath(repoRoot, slug)), { recursive: true });
   fs.writeFileSync(baselinePath(repoRoot, slug), JSON.stringify(baseline, null, 2) + "\n");
   return baseline;
@@ -1065,7 +1127,7 @@ function runCodexJson(repoRoot, { prompt, schema, dir, name, timeout, env }) {
   const outFile = path.join(dir, `${name}-output.json`);
   fs.writeFileSync(schemaFile, JSON.stringify(schema, null, 2));
   fs.rmSync(outFile, { force: true });
-  const result = runCodex(repoRoot, ["exec", "--sandbox", "read-only", "--ephemeral", "--output-schema", schemaFile, "-o", outFile, "-"], { input: prompt, timeout, ...(env ? { env } : {}) });
+  const result = runCodex(repoRoot, ["exec", "--sandbox", "read-only", "-c", "approval_policy=never", "--ephemeral", "--output-schema", schemaFile, "-o", outFile, "-"], { input: prompt, timeout, ...(env ? { env } : {}) });
   return { status: result.status, error: result.error, structured: readJsonFile(outFile), text: `${result.stdout || ""}\n${result.stderr || ""}`.trim(), outFile };
 }
 
@@ -1127,6 +1189,7 @@ module.exports = {
   planChecklist,
   planProblems,
   detectChecks,
+  checkCommands,
   affectedChecks,
   selectTests,
   runCommandsAsync,

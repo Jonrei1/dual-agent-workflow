@@ -10,6 +10,68 @@ const { execFileSync } = require("node:child_process");
 
 const lib = require("../skills/dual-agent-workflow/templates/codex/hooks/workflow-lib");
 
+test("check commands deduplicate only equivalent gates and project checks", (t) => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "ccw-checks-"));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const pkg = path.join(repo, "package.json");
+  const scripts = { test: "tool --flag" };
+  const setScripts = (value = scripts) => fs.writeFileSync(pkg, JSON.stringify({ scripts: value }));
+  const bin = path.join(repo, "node_modules", ".bin", "tool");
+  fs.mkdirSync(path.dirname(bin), { recursive: true });
+  setScripts();
+  assert.deepStrictEqual(lib.checkCommands(repo, ["npx tool --flag"]), ["npx tool --flag", "npm test"]);
+  fs.writeFileSync(bin, "");
+
+  for (const [lockfile, detected, gates] of [
+    ["", "npm test", ["npx tool --flag", "npm run test", "npm run-script test"]],
+    ["pnpm-lock.yaml", "pnpm test", ["pnpm exec tool --flag"]],
+    ["yarn.lock", "yarn test", ["yarn tool --flag", "yarn exec tool --flag"]],
+    ["bun.lock", "bun run test", ["bunx tool --flag"]],
+  ]) {
+    const lock = lockfile && path.join(repo, lockfile);
+    if (lock) fs.writeFileSync(lock, "");
+    assert.deepStrictEqual(lib.checkCommands(repo, [...gates, "other", "other"]), [detected, "other"]);
+    const config = path.join(repo, ".codex", "verify.json");
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    fs.writeFileSync(config, JSON.stringify({ checks: [gates[0], gates[0]] }));
+    const script = lockfile === "pnpm-lock.yaml" ? "pnpm run test" : lockfile === "yarn.lock" ? "yarn run test" : detected;
+    assert.deepStrictEqual(lib.checkCommands(repo, [script]), [gates[0]]);
+    fs.unlinkSync(config);
+    if (lockfile === "yarn.lock") {
+      setScripts({ ...scripts, tool: "other" });
+      assert.deepStrictEqual(lib.checkCommands(repo, gates), ["yarn tool --flag", "yarn test"]);
+      setScripts();
+    }
+    if (lock) fs.unlinkSync(lock);
+  }
+
+  setScripts({ build: "tool build", test: "tool --flag", "test:e2e": "tool e2e" });
+  assert.deepStrictEqual(lib.checkCommands(repo, ["npm run build", "npm run test:e2e"]).slice(0, 2), ["npm run build", "npm run test:e2e"]);
+  setScripts();
+
+  const distinct = ["tool --flag", "pnpm exec tool --flag", "npx tool --flag extra", "npm run test -- extra"];
+  assert.deepStrictEqual(lib.checkCommands(repo, distinct), [...distinct, "npm test"]);
+  for (const hook of ["pretest", "posttest"]) {
+    setScripts({ ...scripts, [hook]: "echo hook" });
+    assert.deepStrictEqual(lib.checkCommands(repo, ["npx tool --flag"]), ["npx tool --flag", "npm test"]);
+  }
+  for (const operator of ["&", "|", ";", ">", "<", "\n"]) {
+    const body = `tool ${operator} other`;
+    setScripts({ test: body });
+    assert.deepStrictEqual(lib.checkCommands(repo, [`npx ${body}`]), [`npx ${body}`, "npm test"]);
+  }
+});
+
+test("runShellAsync uppercases only the drive letter on Windows", { skip: process.platform !== "win32" }, async (t) => {
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ccw-lib-")));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const lowercase = repo.replace(/^[A-Z](?=:)/, (drive) => drive.toLowerCase());
+  assert.match(lowercase, /^[a-z]:/);
+  const result = await lib.runShellAsync(lowercase, "node -p process.cwd()", { timeout: 5000 });
+  assert.strictEqual(result.ok, true, result.output);
+  assert.strictEqual(result.output, lowercase[0].toUpperCase() + lowercase.slice(1));
+});
+
 test("affected checks narrow known test runners and keep full checks when narrowing is unsafe", () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "ccw-affected-"));
   execFileSync("git", ["init", "-q"], { cwd: repo });

@@ -191,10 +191,6 @@ function assertPlanValid(plan) {
   if (problems.length) throw new Stop("failed", `${planRel} isn't runnable:\n  - ${problems.join("\n  - ")}`);
 }
 
-function normalizeCommand(cmd) {
-  return cmd.trim().replace(/^npm (?:run|run-script) test$/, "npm test");
-}
-
 // A gate passes when it exits 0, or when it fails only with errors that were already there
 // before the task started (the baseline `begin` recorded). Result: { ok, preexisting } or
 // { ok: false, gate, summary }.
@@ -203,11 +199,11 @@ async function runGates(phase, { full, signal }) {
     log("gate/check: skipped (manual tests; the user runs them)");
     return { ok: true, preexisting: [], manual: true };
   }
-  const commands = [...new Set([...phase.gates, ...lib.detectChecks(repoRoot)].map(normalizeCommand))];
+  const commands = lib.checkCommands(repoRoot, phase.gates);
   const tree = snapshot();
   const inputs = gateInputs();
   const { checked } = status;
-  if (checked?.ok && checked.full === full && checked.tree === tree && JSON.stringify(checked.commands) === JSON.stringify(commands)
+  if (checked?.ok && (checked.full || !full) && checked.tree === tree && commands.every((cmd) => checked.commands.includes(cmd))
       && Object.entries(inputs).every(([name, hash]) => checked.inputs?.[name] === hash)) {
     log(`gate/check: reused result for tree ${tree.slice(0, 7)}`);
     const previous = taskFile(`phase-${checked.phase}.checks.log`);
@@ -228,7 +224,7 @@ async function runGates(phase, { full, signal }) {
   const reportDir = lib.taskVerifyDir(repoRoot, slug);
   fs.mkdirSync(reportDir, { recursive: true });
   fs.writeFileSync(path.join(reportDir, `phase-${phase.id}.checks.log`), results.map((r) => `$ ${r.cmd} (${r.status})\n${r.output}`).join("\n\n"));
-  const record = { tree, commands, inputs, full, phase: phase.id, ...gateResult(results, baseline, narrowed) };
+  const record = { tree, commands, inputs, full: full || checks.notes.length === 0, phase: phase.id, ...gateResult(results, baseline, narrowed) };
   setStatus({ checked: record });
   return record;
 }
@@ -343,8 +339,9 @@ const auditSchema = {
     verdict: { type: "string", enum: ["PASS", "NEEDS REWORK"] },
     findings: { type: "array", items: { type: "object", properties: {
       owner: { type: "string", enum: ["Codex"] },
+      severity: { type: "string", enum: ["must", "should"] },
       problem: { type: "string" }, evidence: { type: "string" }, proposedFix: { type: "string" },
-    }, required: ["owner", "problem", "evidence", "proposedFix"], additionalProperties: false } },
+    }, required: ["owner", "severity", "problem", "evidence", "proposedFix"], additionalProperties: false } },
   }, required: ["verdict", "findings"], additionalProperties: false,
 };
 
@@ -396,7 +393,8 @@ async function runCodeAudit(prompt) {
       saveOutput(remaining ? "code-audit" : "code-audit-retry", { stdout: result.text });
       const reviewed = result.structured;
       if (!result.error && result.status === 0 && ["PASS", "NEEDS REWORK"].includes(reviewed?.verdict) && Array.isArray(reviewed.findings)
-        && reviewed.findings.every((item) => item?.owner === "Codex" && ["problem", "evidence", "proposedFix"].every((key) => typeof item[key] === "string" && item[key].trim()))) return reviewed;
+        && reviewed.findings.every((item) => item?.owner === "Codex" && ["must", "should"].includes(item.severity)
+          && ["problem", "evidence", "proposedFix"].every((key) => typeof item[key] === "string" && item[key].trim()))) return reviewed;
       throw new Error(result.error?.message || (result.status === 0 ? "Codex returned invalid findings." : `Codex exited with status ${result.status}.`));
     } catch (error) {
       if (!remaining) throw new Stop("failed", `Codex code audit failed after a headless retry: ${error.message} See the code-audit output logs.`);
@@ -474,32 +472,53 @@ function cmdAttest() {
   console.log(`${kind.file} attested for the current tree. Any later edit${phaseArg === "ui" ? " to a frontend file" : ""} needs a new pass and attest.`);
 }
 
+function writeAuditDiff(file, from, to) {
+  const trees = [from, to];
+  const files = run("git", ["diff", "--no-renames", "--name-only", "-z", ...trees, "--", ".", ...lib.workflowPaths]);
+  if (files.status !== 0) throw new Stop("failed", `Could not list audit files: ${files.error?.message || files.stderr}`);
+  const backend = files.stdout.split("\0").filter((file) => file && !lib.frontendPattern.test(file));
+  const diff = backend.length ? run("git", ["diff", "--no-renames", ...trees, "--", ...backend.map((file) => `:(literal)${file}`)]) : { status: 0, stdout: "" };
+  if (diff.status !== 0) throw new Stop("failed", `Could not build the backend audit diff: ${diff.error?.message || diff.stderr}`);
+  fs.writeFileSync(taskFile(file), diff.stdout);
+}
+
 async function finishAudit(plan, useCodex, auditor, { current, head, index, inputs }) {
   const gate = await runGates({ id: "final", gates: plan.phases.flatMap((phase) => phase.gates) }, { full: true });
   if (!gate.ok) throw new Stop("failed", `Final checks failed: ${gate.gate}\n${gate.summary}`);
   fs.mkdirSync(lib.taskVerifyDir(repoRoot, slug), { recursive: true });
   fs.rmSync(taskFile("code-audit.json"), { force: true });
+  const audited = { base: status.startTree, tree: current, planHash: inputs["the plan"], configHash: inputs["verify.json"] };
+  const previous = status.auditRound;
+  const followUp = useCodex && previous?.base === audited.base && previous.planHash === audited.planHash
+    && previous.configHash === audited.configHash && lib.treeExists(repoRoot, previous.tree);
   let reviewed = { verdict: "PASS", findings: [] };
   if (useCodex) {
-    const trees = [status.startTree, current];
-    const files = run("git", ["diff", "--no-renames", "--name-only", "-z", ...trees, "--", ".", ...lib.workflowPaths]);
-    if (files.status !== 0) throw new Stop("failed", `Could not list audit files: ${files.error?.message || files.stderr}`);
-    const backend = files.stdout.split("\0").filter((file) => file && !lib.frontendPattern.test(file));
-    const diff = backend.length ? run("git", ["diff", "--no-renames", ...trees, "--", ...backend.map((file) => `:(literal)${file}`)]) : { status: 0, stdout: "" };
-    if (diff.status !== 0) throw new Stop("failed", `Could not build the backend audit diff: ${diff.error?.message || diff.stderr}`);
-    fs.writeFileSync(taskFile("task.diff"), diff.stdout);
+    writeAuditDiff("task.diff", audited.base, current);
+    const sinceFile = "code-audit-since.diff";
+    let scope;
+    if (followUp) {
+      writeAuditDiff(sinceFile, previous.tree, current);
+      scope = `This is a follow-up audit. Review only the earlier findings below and ${taskFileRel(sinceFile)}, the backend diff since the last conclusive audit. Report every earlier finding that is still open, with its severity, and new problems caused by the later changes. You may trace those changes through unchanged callers and contracts and cite those files.\nEarlier findings:\n${JSON.stringify(previous.findings, null, 2)}`;
+    } else {
+      fs.rmSync(taskFile(sinceFile), { force: true });
+      scope = `Read ${taskFileRel("task.diff")} and relevant backend source files. The diff covers all backend phases, including committed work, and excludes pre-existing user changes.`;
+    }
     setStatus({ auditAttempts: (status.auditAttempts || 0) + 1 });
     const gateNote = gate.manual ? manualTestNote : `Checks already ran. Baseline failures: ${gate.preexisting.join(", ") || "none"}.`;
-    reviewed = await runCodeAudit(`Audit the backend implementation against ${planRel}. Read the plan, ${taskFileRel("task.diff")} and relevant backend source files. The diff covers all backend phases, including committed work, and excludes pre-existing user changes. Frontend work belongs to Claude and is out of scope. Do not edit files, commit or run commands that modify the project. Report only concrete defects with file:line evidence and failing scenarios, including security, correctness and missing risky tests. Assign every finding to Codex. No style findings. All findings require fixes; return PASS only with no findings. ${gateNote}`);
+    reviewed = await runCodeAudit(`Audit the backend implementation against ${planRel}. Read the plan. ${scope}\nFrontend work belongs to Claude and is out of scope. Do not edit files, commit or run commands that modify the project. Assign every finding to Codex and provide file:line evidence. Use severity must for a defect that realistic use or an attacker can trigger, such as a wrong result, lost or exposed data, a broken permission or a failed upgrade. Include the scenario that triggers it. Use severity should for other observations worth reporting, including a missing test with no known defect behind it. Return NEEDS REWORK only when there is a must finding. Otherwise return PASS. ${gateNote}`);
   }
   const unchanged = snapshot() === current && lib.gitOut(repoRoot, ["rev-parse", "--verify", "HEAD"]) === head && lib.gitOut(repoRoot, ["diff", "--cached", "--binary"]) === index
     && Object.entries(gateInputs()).every(([key, hash]) => inputs[key] === hash);
-  const verdict = reviewed.verdict === "PASS" && !reviewed.findings.length && unchanged ? "PASS" : "NEEDS REWORK";
-  const report = { ...reviewed, auditor, verdict, base: status.startTree, tree: current, planHash: inputs["the plan"], configHash: inputs["verify.json"], at: new Date().toISOString() };
+  const conclusive = unchanged && (reviewed.verdict === "PASS" || reviewed.findings.length > 0);
+  const verdict = conclusive && !reviewed.findings.some((item) => item.severity === "must") ? "PASS" : "NEEDS REWORK";
+  const report = { ...reviewed, auditor, verdict, ...audited, at: new Date().toISOString() };
   fs.writeFileSync(taskFile("code-audit.json"), JSON.stringify(report, null, 2) + "\n");
-  const findings = reviewed.findings.map((item) => `- ${item.owner}: ${item.problem}\n  Evidence: ${item.evidence}\n  Fix: ${item.proposedFix}`).join("\n");
-  fs.writeFileSync(taskFile("code-audit.md"), `# ${auditor} code audit\n\n${useCodex ? findings : "Final QA: final-qa.md"}\n${unchanged ? "" : "Working tree changed during audit; review again.\n"}\nCODE AUDIT: ${verdict}\n`);
-  setStatus({ step: "audited", auditVerdict: verdict });
+  const formatFindings = (items) => items.map((item) => `- ${item.severity.toUpperCase()} ${item.owner}: ${item.problem}\n  Evidence: ${item.evidence}\n  Fix: ${item.proposedFix}`).join("\n");
+  const findings = useCodex ? formatFindings(reviewed.findings) : "Final QA: final-qa.md";
+  const earlier = !conclusive && followUp && previous.findings.length
+    ? `\n## Findings from the last conclusive round\n\n${formatFindings(previous.findings)}\n` : "";
+  fs.writeFileSync(taskFile("code-audit.md"), `# ${auditor} code audit\n\n${findings}\n${earlier}${unchanged ? "" : "Working tree changed during audit; review again.\n"}\nCODE AUDIT: ${verdict}\n`);
+  setStatus({ step: "audited", auditVerdict: verdict, ...(useCodex && conclusive ? { auditRound: { ...audited, findings: reviewed.findings } } : {}) });
   console.log(readFile(taskFile("code-audit.md")));
   return verdict === "PASS" ? 0 : exitCodes.rework;
 }
@@ -571,7 +590,7 @@ function gateInputs() {
 function handoffMessage() {
   const phase = flagValue("--phase");
   if (flags.has("--continue")) {
-    return `Continue ${planRel}: read .codex/autopilot/status.json and re-run the step that stopped, then carry on. Follow ${lib.codexRulesRel}, section ${phase ? "Single-phase handoff" : "Full plan execution"}.${phase ? ` Resume only phase ${phase} and stop after it passes so Claude can review it. If code-audit.md has backend findings, run phase ${phase}, fix those findings within its scope and verify again; preserve the original task baseline.` : ""}`;
+    return `Continue ${planRel}: read .codex/autopilot/status.json and re-run the step that stopped, then carry on. Follow ${lib.codexRulesRel}, section ${phase ? "Single-phase handoff" : "Full plan execution"}.${phase ? ` Resume only phase ${phase} and stop after it passes so Claude can review it. If code-audit.md has MUST findings in scope, run phase ${phase} and verify again after the fixes. Preserve the original task baseline.` : ""} Fix the MUST findings in code-audit.md within phase scope and leave SHOULD findings alone.`;
   }
   return phase
     ? `Execute phase ${phase} of ${planRel}. Follow ${lib.codexRulesRel}, section Single-phase handoff. Use phase and verify on the full-execution protocol.`
@@ -746,7 +765,7 @@ async function cmdHandoff() {
       let attempt = 0;
       for (;;) {
         const result = runCodex(["exec", "--sandbox", "workspace-write", "--json", "-"], {
-          input: `Implement only phase ${phase.id} of ${planRel}. Read the plan and ${lib.codexRulesRel}. HEADLESS IMPLEMENTATION: the host runner owns phase, verify, stop, close and all .codex/.git state. Do not run those coordination commands or write workflow files. Edit only the backend scope for this phase; never edit frontend. Do not commit, stage, stash or push. Do not ask for handoff. On rework read .codex/verify/${slug}/alignment.md and code-audit.md if present, and phase-${phase.id}.checks.log; fix their in-scope backend defects. Return what changed and any blocker.`,
+          input: `Implement only phase ${phase.id} of ${planRel}. Read the plan and ${lib.codexRulesRel}. HEADLESS IMPLEMENTATION: the host runner owns phase, verify, stop, close and all .codex/.git state. Do not run those coordination commands or write workflow files. Edit only the backend scope for this phase; never edit frontend. Do not commit, stage, stash or push. Do not ask for handoff. On rework read .codex/verify/${slug}/alignment.md, phase-${phase.id}.checks.log and code-audit.md if present. Fix in-scope defects from alignment and checks and the MUST findings from code-audit.md. Leave SHOULD findings alone. Return what changed and any blocker.`,
         });
         const output = saveOutput(`execution-${phase.id}-${++attempt}`, result);
         if (result.error || result.status !== 0) throw new Stop("failed", `Headless Codex failed: ${result.error?.message || `exit ${result.status}`}; see ${output}. Check CLI authentication, permissions and logs.`);
@@ -935,16 +954,18 @@ async function recordBaseline(plan, tree) {
     log(`baseline: off (${status.manualTests ? "manual tests" : "verify.json"})`);
     return;
   }
-  const commands = [...new Set([...plan.phases.flatMap((phase) => phase.gates), ...lib.detectChecks(repoRoot)].map(normalizeCommand))];
+  const aliases = new Map();
+  const commands = lib.checkCommands(repoRoot, plan.phases.flatMap((phase) => phase.gates), aliases);
   if (!commands.length) return;
   log(`baseline: running ${commands.length} gate/check command(s) on the starting tree`);
-  const baseline = await lib.recordBaseline(repoRoot, slug, commands, { tree, timeout: callTimeoutMs });
-  const failing = Object.entries(baseline.commands).filter(([, result]) => !result.ok);
+  const baseline = await lib.recordBaseline(repoRoot, slug, commands, { tree, timeout: callTimeoutMs, aliases });
+  const failing = commands.filter((cmd) => !baseline.commands[cmd].ok);
   if (!failing.length) {
     log("baseline: every gate and check passes on the starting tree");
     return;
   }
-  for (const [cmd, result] of failing) {
+  for (const cmd of failing) {
+    const result = baseline.commands[cmd];
     log(`baseline: "${cmd}" already fails before the task (${result.status}, ${result.lines.length} line(s)); those errors won't block the run`);
   }
 }

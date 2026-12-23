@@ -85,6 +85,7 @@ exec node "$root/${COMMIT_GATE}" --git
 // Scripts the workflow owns: always the plugin's version, and removed once a later version drops them.
 const OWNED = ["codex/hooks/claude-verify.js", "codex/hooks/workflow-lib.js", "codex/hooks/claude-plan-gate.js", "codex/hooks/claude-completion-gate.js", "codex/hooks/claude-commit-gate.js", "codex/hooks/ui-capture.js", "codex/autopilot.js"];
 const CODEX_RULES = ".codex/workflow/CODEX.md";
+const CODEX_CONFIG = ".codex/config.toml";
 // Claude's UI build command and anti-slop rule, owned like the scripts; not in a Codex-only project.
 const CLAUDE_OWNED = ["claude/commands/execute-ui-plan.md", "claude/rules/frontend-ai-slop.md"];
 // Files the user may customize: created when missing, refreshed only while still unmodified.
@@ -328,6 +329,7 @@ function write(file, content, step, note, mode) {
   }
   changed.push(step);
   record(step, true, note);
+  return true;
 }
 
 // Deletes a file an earlier version installed. Tracked files and links are never touched.
@@ -342,13 +344,14 @@ function remove(root, rel) {
   }
   changed.push(`${rel} (removed)`);
   record(rel, true, "stale file from an earlier version removed");
+  return true;
 }
 
-// Reads a text file without a UTF-8 BOM (Windows PowerShell 5.1 writes one, and JSON.parse
-// rejects it), or null when it can't be read.
-function readText(file) {
+// Strip a UTF-8 BOM by default (Windows PowerShell 5.1 writes one, and JSON.parse rejects it).
+function readText(file, stripBom = true) {
   try {
-    return fs.readFileSync(file, "utf8").replace(/^﻿/, "");
+    const text = fs.readFileSync(file, "utf8");
+    return stripBom ? text.replace(/^\uFEFF/, "") : text;
   } catch {
     return null;
   }
@@ -368,12 +371,38 @@ function copyOwned(root, from, to) {
 // Files the user may customize: created when missing, and refreshed to the plugin's version
 // only while they still match what an earlier run installed (the manifest holds its hash).
 // Edited files are kept.
-function copyManaged(root, source, to, previous) {
-  const current = readText(path.join(root, to));
+function copyManaged(root, source, to, previous, current = readText(path.join(root, to))) {
   if (current === null) return write(path.join(root, to), source, to, "created");
   if (current === source) return record(to, true, "up to date");
   if (previous[to] && previous[to] === sha(current)) return write(path.join(root, to), source, to, "updated to the plugin's version");
   record(to, true, "customized, kept");
+}
+
+function manageCodexConfig(root, mode, managed) {
+  const file = path.join(root, CODEX_CONFIG);
+  if (!path.relative(os.homedir(), root) ||
+      (process.env.CODEX_HOME && !path.relative(process.env.CODEX_HOME, path.dirname(file))) ||
+      throughLink(root, CODEX_CONFIG)) return;
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  const current = stat?.isFile() ? readText(file, false) : null;
+  if (stat && current === null) return;
+  if (!stat) delete managed[CODEX_CONFIG];
+  const owned = current !== null && sha(current) === managed[CODEX_CONFIG];
+  if (mode === "claude") {
+    if (owned && remove(root, CODEX_CONFIG)) delete managed[CODEX_CONFIG];
+    return;
+  }
+
+  if (current !== null && !owned) {
+    const topLevel = current.replace(/^\uFEFF/, "").split(/^[ \t]*\[\[?[^\r\n]+\]\]?[ \t]*(?:#.*)?\r?$/m, 1)[0];
+    if (!/^[ \t]*(?:approvals_reviewer|"approvals_reviewer"|'approvals_reviewer')[ \t]*=/m.test(topLevel)) {
+      const note = 'To enable automatic approval review, set these at the top level:\n  approval_policy = "on-request"\n  approvals_reviewer = "auto_review"';
+      if (sync) notices.push(`${CODEX_CONFIG} was kept. ${note}`);
+      else record(CODEX_CONFIG, null, `existing file kept. ${note}`);
+    }
+  }
+  const source = fs.readFileSync(path.join(templates, "codex", "config.toml"), "utf8");
+  if (copyManaged(root, source, CODEX_CONFIG, managed, current)) managed[CODEX_CONFIG] = sha(source);
 }
 
 // Only paths shaped like a script the plugin ships can be removed: a top-level .codex/*.js,
@@ -564,7 +593,7 @@ function hookCommands(group) {
 }
 
 // Local-only workflow paths, hidden from git status through .git/info/exclude.
-function localPaths(root) {
+function localPaths(root, mode) {
   return [
     ".codex/plans/",
     ".codex/verify/",
@@ -581,6 +610,7 @@ function localPaths(root) {
     ".codex/hooks/claude-commit-gate.js",
     ".codex/hooks/ui-capture.js",
     ...(isTracked(root, ".codex/hooks.json") ? [] : [".codex/hooks.json"]),
+    ...(mode === "claude" || isTracked(root, CODEX_CONFIG) ? [] : [CODEX_CONFIG]),
     "CLAUDE.local.md",
     ".claude/settings.local.json",
     ...CLAUDE_OWNED.map((file) => `.${file}`),
@@ -608,9 +638,9 @@ function appendBlock(file, step, heading, wanted) {
   write(file, lines.join(eol), step, note);
 }
 
-function updateExclude(root) {
+function updateExclude(root, mode) {
   const rel = gitIn(root, ["rev-parse", "--git-path", "info/exclude"]).stdout.trim() || ".git/info/exclude";
-  appendBlock(path.resolve(root, rel), ".git/info/exclude", "Claude + Codex workflow (local only)", localPaths(root));
+  appendBlock(path.resolve(root, rel), ".git/info/exclude", "Claude + Codex workflow (local only)", localPaths(root, mode));
 }
 
 // The manifest written by an earlier run. A committed one isn't trusted (anyone could have
@@ -701,6 +731,11 @@ function setupProject(root, graphify, mode) {
     if (text !== null && text === source) managed[to] = sha(text);
     else if (previous.managed?.[to]) managed[to] = previous.managed[to];
   }
+  const configOwnership = { ...previous.managed };
+  manageCodexConfig(root, mode, configOwnership);
+  const configHash = configOwnership[CODEX_CONFIG];
+  if (configHash) managed[CODEX_CONFIG] = configHash;
+  const configOwnershipChanged = configHash !== previous.managed?.[CODEX_CONFIG];
 
   // A Codex-only project has no Claude: its CLAUDE.local.md and settings are left as they are.
   if (mode !== "codex") {
@@ -708,7 +743,7 @@ function setupProject(root, graphify, mode) {
     mergeClaudeSettings(root, graphify, guards, mode);
   }
   mergeProjectHooks(root, mode);
-  updateExclude(root);
+  updateExclude(root, mode);
   const gitHook = installCommitHook(root, mode, previous);
 
   if (!dryRun) {
@@ -717,11 +752,12 @@ function setupProject(root, graphify, mode) {
     // Keep ownership after a partial setup without marking the upgrade complete.
     const manifest = complete
       ? { version: pluginVersion, mode, ...(guards ? {} : { guards: false }), files: ownedPaths, managed }
-      : { ...previous, mode, ...(guards ? {} : { guards: false }), files: [...new Set([...(Array.isArray(previous.files) ? previous.files : []), ...installedClaude])] };
+      : { ...previous, mode, ...(guards ? {} : { guards: false }), ...(configOwnershipChanged ? { managed: configOwnership } : {}),
+        files: [...new Set([...(Array.isArray(previous.files) ? previous.files : []), ...installedClaude])] };
     if (gitHook) manifest.gitHook = HOOK_NAME;
     else delete manifest.gitHook;
     const text = JSON.stringify(manifest, null, 2) + "\n";
-    if ((complete || installedClaude.length || gitHook !== (previous.gitHook === HOOK_NAME)) && readText(path.join(root, MANIFEST)) !== text) write(path.join(root, MANIFEST), text, MANIFEST, complete ? `workflow v${pluginVersion}` : "kept ownership after partial setup");
+    if ((complete || installedClaude.length || configOwnershipChanged || gitHook !== (previous.gitHook === HOOK_NAME)) && readText(path.join(root, MANIFEST)) !== text) write(path.join(root, MANIFEST), text, MANIFEST, complete ? `workflow v${pluginVersion}` : "kept ownership after partial setup");
   }
 
   if (!dryRun && !sync) {

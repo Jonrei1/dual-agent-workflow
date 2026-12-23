@@ -73,10 +73,13 @@ test("setup in a team repo changes no tracked file and leaves git status clean",
   const exclude = read(dir, ".git/info/exclude");
   assert.match(exclude, /# Claude \+ Codex workflow \(local only\)/);
   assert.match(exclude, /^\.codex\/plans\/$/m);
+  assert.match(exclude, /^\.codex\/config\.toml$/m);
   assert.match(exclude, /^CLAUDE\.local\.md$/m);
   assert.doesNotMatch(exclude, /^\.codex\/hooks\.json$/m, "a tracked hooks.json isn't excluded");
 
   assert.ok(!fs.existsSync(path.join(dir, "..", `${path.basename(dir)}-codex-home`, "hooks.json")));
+  assert.ok(!fs.existsSync(path.join(dir, "..", `${path.basename(dir)}-codex-home`, "config.toml")));
+  assert.strictEqual(read(dir, ".codex/config.toml"), read(skill, "templates/codex/config.toml"));
 
   const settings = JSON.parse(read(dir, ".claude/settings.local.json"));
   assert.strictEqual(settings.hooks.PostToolUse[0].matcher, "ExitPlanMode");
@@ -212,6 +215,7 @@ test("--claude-only sets up Claude alone: no Codex rules or hooks, and Claude bu
   assert.doesNotMatch(rules, /handoff|autopilot\.js review|<!-- only|Codex implements/);
   assert.ok(!fs.existsSync(path.join(dir, ".codex/workflow/CODEX.md")));
   assert.ok(!fs.existsSync(path.join(dir, ".codex/hooks.json")));
+  assert.ok(!fs.existsSync(path.join(dir, ".codex/config.toml")));
   assert.strictEqual(JSON.parse(read(dir, ".claude/settings.local.json")).hooks.PostToolUse[0].matcher, "ExitPlanMode");
   assert.doesNotMatch(read(dir, ".codex/plans/_template.md"), /<!-- only/);
   const gate = spawnSync(process.execPath, [path.join(dir, ".codex/hooks/claude-plan-gate.js")], { input: "{}", encoding: "utf8" });
@@ -224,6 +228,8 @@ test("--codex-only sets up Codex alone, keeps the mode on re-runs, and switching
   let result = install(dir, ["--codex-only"]);
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
   assert.strictEqual(manifestMode(dir), "codex");
+  assert.strictEqual(read(dir, ".codex/config.toml"), read(skill, "templates/codex/config.toml"));
+  assert.match(read(dir, ".git/info/exclude"), /^\.codex\/config\.toml$/m);
   assert.ok(!fs.existsSync(path.join(dir, "CLAUDE.local.md")));
   assert.ok(!fs.existsSync(path.join(dir, ".claude/settings.local.json")));
   const rules = read(dir, ".codex/workflow/CODEX.md");
@@ -244,10 +250,57 @@ test("--codex-only sets up Codex alone, keeps the mode on re-runs, and switching
   result = install(dir, ["--claude-only"]);
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
   assert.strictEqual(manifestMode(dir), "claude");
+  assert.ok(!fs.existsSync(path.join(dir, ".codex/config.toml")));
   assert.ok(!fs.existsSync(path.join(dir, ".codex/workflow/CODEX.md")), "the Codex rules are removed");
   assert.match(read(dir, "CLAUDE.local.md"), /^## Workflow/m);
   assert.ok(!JSON.parse(read(dir, ".codex/hooks.json")).hooks.SessionStart, "the Codex rules hook is removed");
   assert.match(read(dir, ".codex/plans/_template.md"), /Frontend \(Claude\)/, "an unedited plan template follows the mode");
+});
+
+test("setup keeps a user-owned Codex config and suggests the approval settings", () => {
+  const dir = gitRepo();
+  const userConfig = 'approval_policy = "never"\n# approvals_reviewer = "user"\n[profiles.local]\napprovals_reviewer = "user"\n';
+  write(dir, ".codex/config.toml", userConfig);
+  const userHome = path.join(dir, "..", `${path.basename(dir)}-codex-home`, "config.toml");
+  write(dir, path.relative(dir, userHome), "# user Codex home\n");
+  const result = install(dir);
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /existing file kept[\s\S]*approval_policy = "on-request"\r?\n  approvals_reviewer = "auto_review"/);
+  assert.strictEqual(read(dir, ".codex/config.toml"), userConfig);
+  assert.strictEqual(fs.readFileSync(userHome, "utf8"), "# user Codex home\n");
+  assert.strictEqual(git(dir, "status", "--porcelain"), "");
+
+  write(dir, ".codex/config.toml", read(skill, "templates/codex/config.toml"));
+  const resync = install(dir, ["--sync"]);
+  assert.strictEqual(resync.stdout, "");
+  assert.strictEqual(JSON.parse(read(dir, ".codex/workflow-manifest.json")).managed[".codex/config.toml"], undefined);
+  assert.strictEqual(install(dir, ["--claude-only"]).status, 0);
+  assert.strictEqual(read(dir, ".codex/config.toml"), read(skill, "templates/codex/config.toml"));
+});
+
+test("a tracked Codex config is kept and excluded from the workflow ignore entries", () => {
+  const dir = gitRepo();
+  const config = ".codex/config.toml";
+  const text = 'approvals_reviewer = "user"\n';
+  write(dir, config, text);
+  git(dir, "add", config);
+  git(dir, "commit", "-qm", "team Codex config");
+  const result = install(dir);
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  assert.strictEqual(read(dir, config), text);
+  assert.doesNotMatch(result.stdout, /To enable automatic approval review/);
+  assert.doesNotMatch(read(dir, ".git/info/exclude"), /^\.codex\/config\.toml$/m);
+  assert.strictEqual(git(dir, "status", "--porcelain"), "");
+});
+
+test("project setup dry run leaves the Codex config, manifest and Git exclude unwritten", () => {
+  const dir = gitRepo();
+  const exclude = read(dir, ".git/info/exclude");
+  const result = install(dir, ["--dry-run"]);
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /\.codex\/config\.toml: dry run, not written/);
+  assert.ok(!fs.existsSync(path.join(dir, ".codex")));
+  assert.strictEqual(read(dir, ".git/info/exclude"), exclude);
 });
 
 test("--claude-only and --codex-only together are refused", () => {
@@ -473,9 +526,9 @@ test("handoff refuses a plan that fails the checklist", () => {
 
 // A codex stand-in (tests/fixtures/fake-codex.js) on PATH. Its app-server serves the threads
 // in threadsFile; `queue` records its arguments in argsFile.
-function fakeCodex({ threads, queueCode = 0, proxyCode = 0, review, execCode = 0, execute = false, audit } = {}) {
+function fakeCodex({ threads, queueCode = 0, proxyCode = 0, review, execCode = 0, execute = false, audit, auditEdit } = {}) {
   const bin = tempDir("ccw-bin-");
-  const config = { threadsFile: path.join(bin, "threads.json"), argsFile: path.join(bin, "args.txt"), queueCode, proxyCode, review, execCode, execute, audit };
+  const config = { threadsFile: path.join(bin, "threads.json"), argsFile: path.join(bin, "args.txt"), queueCode, proxyCode, review, execCode, execute, audit, auditEdit };
   fs.writeFileSync(path.join(bin, "config.json"), JSON.stringify(config));
   if (threads) fs.writeFileSync(config.threadsFile, JSON.stringify(threads));
   const script = path.join(__dirname, "fixtures", "fake-codex.js");
@@ -746,6 +799,21 @@ ui: no
 
 const oldError = "src/old.ts(1,23): error TS2307: Cannot find module 'exceljs'.";
 
+function twoGatePlan(first, second) {
+  return gatePlan.replace("node gate.js", first) + `
+**Hands off:** src/label.js exports the updated label.
+
+## Phase 2: Finish the label
+**Scope:** src/label.js
+**Steps:**
+1. Finish the label.
+**Covers:** A1
+**Done when:** the label is complete.
+**Gate (must pass):**
+- \`${second}\`
+`;
+}
+
 // A repo whose gate prints errors.txt and fails when it isn't empty.
 function gateRepo(errors, plan = gatePlan) {
   const dir = gitRepo();
@@ -782,6 +850,7 @@ test("normal-risk backend execution requires final Claude QA and makes no Codex 
   assert.strictEqual(closed.state, "done");
   assert.match(completion(dir, { hook_event_name: "Stop" }).reason, /audit/);
   const codexArgs = fs.readFileSync(codex.argsFile, "utf8");
+  assert.match(fs.readFileSync(codex.argsFile + ".prompt", "utf8"), /Fix in-scope defects[\s\S]*MUST findings from code-audit\.md\. Leave SHOULD findings alone/);
   result = step(dir, ["audit"], env);
   assert.strictEqual(result.status, 1);
   assert.match(result.stderr, /final-qa\.md/);
@@ -991,6 +1060,22 @@ test("sync adds the commit gate to an older install and skips a tracked copy", (
 });
 
 const highRiskGatePlan = gatePlan.replace("risk: normal", "risk: high");
+const auditStatus = ".codex/autopilot/status.json";
+const auditReports = ".codex/verify/fix-label";
+const wrongLabel = { owner: "Codex", severity: "must", problem: "Wrong label for input X", evidence: "src/label.js:1", proposedFix: "Return right" };
+
+function verifiedAuditRepo() {
+  const dir = gateRepo("", highRiskGatePlan);
+  assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
+  write(dir, "src/label.js", "exports.label = 'wrong';\n");
+  const verified = step(dir, ["verify", "1"], fakeClaude().env);
+  assert.strictEqual(verified.status, 0, verified.stdout + verified.stderr);
+  return dir;
+}
+
+function auditRound(dir) {
+  return JSON.parse(read(dir, auditStatus)).auditRound;
+}
 
 test("the verifier sends a long alignment prompt to Claude over stdin", () => {
   const dir = gateRepo("", highRiskGatePlan);
@@ -1006,7 +1091,7 @@ test("the verifier sends a long alignment prompt to Claude over stdin", () => {
   assert.strictEqual(call.args[call.args.indexOf("-p") + 1], "--model");
 });
 
-test("the Codex audit uses the open CLI, covers committed backend changes and expires after edits", () => {
+test("the visible Codex audit covers committed work and a SHOULD report passes all gates until edits", () => {
   const dir = gateRepo("", highRiskGatePlan);
   // Model a checkpoint committed by an older installation without the Git hook.
   fs.unlinkSync(path.resolve(dir, git(dir, "rev-parse", "--git-path", "hooks"), "pre-commit"));
@@ -1017,13 +1102,16 @@ test("the Codex audit uses the open CLI, covers committed backend changes and ex
   assert.strictEqual(step(dir, ["verify", "1"], fakeClaude().env).status, 0);
   git(dir, "add", "src/label.js");
   git(dir, "commit", "-qm", "backend checkpoint");
+  write(dir, "src/second.js", "exports.other = 'also right';\n");
+  git(dir, "add", "src/second.js");
   write(dir, "src/Page.jsx", "export default () => <p>right</p>;\n");
   write(dir, "src/components/page.ts", "export const label = 'right';\n");
   assert.match(step(dir, ["audit"]).stderr, /Frontend files changed/);
   write(dir, ".codex/verify/fix-label/final-ui-audit.md", "UI AUDIT: PASS\n");
   assert.match(step(dir, ["audit"]).stderr, /attest .* ui after the UI audit passes/);
   assert.strictEqual(step(dir, ["attest", "ui"]).status, 0);
-  const codex = fakeCodex({ threads: [liveThread(liveId, dir)], audit: { verdict: "PASS", findings: [] } });
+  const finding = { owner: "Codex", severity: "should", problem: "Label could use another test", evidence: "src/label.js:1", proposedFix: "Add a label test" };
+  const codex = fakeCodex({ threads: [liveThread(liveId, dir)], audit: { verdict: "NEEDS REWORK", findings: [finding] } });
   const result = step(dir, ["audit"], { ...codex.env, CCW_WAIT_POLL_MS: "10" });
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /Code audit running visibly/);
@@ -1032,11 +1120,26 @@ test("the Codex audit uses the open CLI, covers committed backend changes and ex
   assert.match(diff, /src\/label.js/);
   assert.doesNotMatch(diff, /src\/(?:Page\.jsx|components\/page\.ts)/);
   assert.match(read(dir, ".codex/verify/fix-label/code-audit-request.md"), /Frontend work belongs to Claude and is out of scope/);
+  assert.match(read(dir, `${auditReports}/code-audit.md`), /SHOULD Codex: Label could use another test/);
+  const report = JSON.parse(read(dir, `${auditReports}/code-audit.json`));
+  assert.strictEqual(report.verdict, "PASS");
+  assert.deepStrictEqual(report.findings, [finding]);
+  write(dir, auditStatus, JSON.stringify({ ...JSON.parse(read(dir, auditStatus)), state: "done" }));
+  const gate = path.join(dir, ".codex/hooks/claude-commit-gate.js");
+  const claudeGate = () => spawnSync(process.execPath, [gate], {
+    cwd: dir, encoding: "utf8", input: JSON.stringify({ tool_name: "Bash", tool_input: { command: 'git commit --only -m "verified" -- src/second.js' } }),
+  });
+  const gitGate = () => spawnSync(process.execPath, [gate, "--git"], { cwd: dir, encoding: "utf8" });
   assert.deepStrictEqual(completion(dir, { hook_event_name: "Stop" }), {});
-  const statusFile = ".codex/autopilot/status.json";
-  write(dir, statusFile, JSON.stringify({ ...JSON.parse(read(dir, statusFile)), state: "done" }));
+  assert.deepStrictEqual(JSON.parse(claudeGate().stdout), {});
+  const accepted = gitGate();
+  assert.strictEqual(accepted.status, 0, accepted.stderr);
   write(dir, "src/label.js", "exports.label = 'wrong again';\n");
   assert.strictEqual(completion(dir, { hook_event_name: "Stop" }).decision, "block");
+  assert.match(JSON.parse(claudeGate().stdout).hookSpecificOutput.permissionDecisionReason, /working tree changed/);
+  const rejected = gitGate();
+  assert.strictEqual(rejected.status, 1);
+  assert.match(rejected.stderr, /working tree changed/);
   assert.ok(!completion(dir, { hook_event_name: "Stop", stop_hook_active: true }).decision, "no infinite Stop loop");
   const invalid = fakeCodex({ threads: [liveThread(liveId, dir)], audit: { verdict: "PASS" } });
   const retried = step(dir, ["audit"], invalid.env);
@@ -1055,21 +1158,17 @@ test("a failed audit queue falls back to a read-only exec", () => {
   assert.strictEqual(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /Could not queue and resume.*Running headlessly/);
   assert.match(result.stdout, /Final code audit started/);
-  assert.deepStrictEqual(JSON.parse(fs.readFileSync(codex.argsFile, "utf8")).slice(0, 4), ["exec", "--sandbox", "read-only", "--ephemeral"]);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(codex.argsFile, "utf8")).slice(0, 6), ["exec", "--sandbox", "read-only", "-c", "approval_policy=never", "--ephemeral"]);
   const final = JSON.parse(read(dir, ".codex/autopilot/status.json"));
   assert.strictEqual(final.step, "audited");
   assert.strictEqual(final.auditVerdict, "PASS");
 });
 
-test("audit findings cannot pass, remain assigned to their implementer and stop after two reworks", () => {
-  const dir = gateRepo("", highRiskGatePlan);
-  assert.strictEqual(step(dir, ["begin"]).status, 0);
-  assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
-  write(dir, "src/label.js", "exports.label = 'wrong';\n");
-  assert.strictEqual(step(dir, ["verify", "1"], fakeClaude().env).status, 0);
-  const codex = fakeCodex({ review: { verdict: "PASS", findings: [{ owner: "Codex", problem: "Wrong label for input X", evidence: "src/label.js:1", proposedFix: "Return right" }] } });
+test("MUST audit findings block a reviewer PASS and stop after two reworks", () => {
+  const dir = verifiedAuditRepo();
+  const codex = fakeCodex({ review: { verdict: "PASS", findings: [wrongLabel] } });
   for (let n = 0; n < 3; n++) assert.strictEqual(step(dir, ["audit"], codex.env).status, 3);
-  assert.match(read(dir, ".codex/verify/fix-label/code-audit.md"), /Codex: Wrong label/);
+  assert.match(read(dir, `${auditReports}/code-audit.md`), /MUST Codex: Wrong label/);
   assert.strictEqual(step(dir, ["audit"], codex.env).status, 4);
   const statusFile = ".codex/autopilot/status.json";
   const stuck = JSON.parse(read(dir, statusFile));
@@ -1086,6 +1185,96 @@ test("audit findings cannot pass, remain assigned to their implementer and stop 
   assert.deepStrictEqual(resumed.phases, stuck.phases);
   assert.strictEqual(resumed.auditVerdict, "PASS");
 });
+
+test("NEEDS REWORK without findings and a tree changing during audit leave no conclusive round", () => {
+  const dir = verifiedAuditRepo();
+  const empty = fakeCodex({ review: { verdict: "NEEDS REWORK", findings: [] } });
+  const inconclusive = step(dir, ["audit"], empty.env);
+  assert.strictEqual(inconclusive.status, 3, inconclusive.stdout + inconclusive.stderr);
+  assert.strictEqual(auditRound(dir), undefined);
+  const changesTree = fakeCodex({ auditEdit: { file: "src/label.js", text: "exports.label = 'changed during audit';\n" } });
+  const changed = step(dir, ["audit"], changesTree.env);
+  assert.strictEqual(changed.status, 3, changed.stdout + changed.stderr);
+  assert.match(changed.stdout, /Working tree changed during audit/);
+  assert.strictEqual(auditRound(dir), undefined);
+});
+
+test("a conclusive audit round survives phase rework and supplies only the later backend diff", () => {
+  const dir = verifiedAuditRepo();
+  const first = step(dir, ["audit"], fakeCodex({ review: { verdict: "NEEDS REWORK", findings: [wrongLabel] } }).env);
+  assert.strictEqual(first.status, 3, first.stdout + first.stderr);
+  const previous = auditRound(dir);
+  assert.deepStrictEqual(previous, {
+    base: JSON.parse(read(dir, auditStatus)).startTree,
+    tree: lib.snapshot(dir),
+    planHash: lib.fileHash(path.join(dir, ".codex/plans/fix-label.md")),
+    configHash: lib.fileHash(path.join(dir, ".codex/verify.json")),
+    findings: [wrongLabel],
+  });
+  assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
+  assert.ok(!fs.existsSync(path.join(dir, auditReports, "code-audit.json")));
+  assert.deepStrictEqual(auditRound(dir), previous);
+  write(dir, "src/fix.js", "exports.fix = () => 'right';\n");
+  assert.strictEqual(step(dir, ["verify", "1"], fakeClaude().env).status, 0);
+  write(dir, "src/Page.jsx", "export default () => <p>right</p>;\n");
+  write(dir, `${auditReports}/final-ui-audit.md`, "UI AUDIT: PASS\n");
+  assert.strictEqual(step(dir, ["attest", "ui"]).status, 0);
+
+  const inconclusive = fakeCodex({ review: { verdict: "NEEDS REWORK", findings: [] } });
+  const second = step(dir, ["audit"], inconclusive.env);
+  assert.strictEqual(second.status, 3, second.stdout + second.stderr);
+  assert.match(read(dir, `${auditReports}/code-audit.md`), /## Findings from the last conclusive round\r?\n\r?\n- MUST Codex: Wrong label for input X[\s\S]*CODE AUDIT: NEEDS REWORK/);
+  assert.deepStrictEqual(JSON.parse(read(dir, `${auditReports}/code-audit.json`)).findings, []);
+  const prompt = fs.readFileSync(inconclusive.argsFile + ".prompt", "utf8");
+  assert.match(prompt, /earlier finding that is still open, with its severity/);
+  assert.match(prompt, /"severity": "must"[\s\S]*Wrong label for input X/);
+  assert.match(prompt, /new problems caused by the later changes/);
+  assert.match(prompt, /unchanged callers and contracts and cite those files/);
+  assert.match(prompt, /Frontend work belongs to Claude and is out of scope/);
+  assert.match(prompt, /code-audit-since\.diff/);
+  assert.doesNotMatch(prompt, /task\.diff/);
+  const since = read(dir, `${auditReports}/code-audit-since.diff`);
+  assert.match(since, /src\/fix\.js/);
+  assert.doesNotMatch(since, /src\/(?:label\.js|Page\.jsx)/);
+  assert.match(read(dir, `${auditReports}/task.diff`), /src\/label\.js/);
+  assert.deepStrictEqual(auditRound(dir), previous);
+
+  const third = step(dir, ["audit"], fakeCodex().env);
+  assert.strictEqual(third.status, 0, third.stdout + third.stderr);
+  assert.doesNotMatch(read(dir, `${auditReports}/code-audit.md`), /Wrong label for input X/);
+  assert.strictEqual(auditRound(dir).tree, lib.snapshot(dir));
+  assert.deepStrictEqual(auditRound(dir).findings, []);
+  assert.strictEqual(step(dir, ["close"], fakeCloseTools(fakeClaude()).env).status, 0);
+  assert.strictEqual(step(dir, ["finish"]).status, 0);
+  assert.strictEqual(step(dir, ["begin"]).status, 0);
+  assert.strictEqual(auditRound(dir), undefined);
+});
+
+for (const input of [".codex/plans/fix-label.md", ".codex/verify.json"]) {
+  test(`changing ${input} requires begin again and restarts the full audit`, () => {
+    const dir = verifiedAuditRepo();
+    const codex = fakeCodex({ review: { verdict: "NEEDS REWORK", findings: [wrongLabel] } });
+    const first = step(dir, ["audit"], codex.env);
+    assert.strictEqual(first.status, 3, first.stdout + first.stderr);
+    const previous = auditRound(dir);
+    write(dir, input, read(dir, input) + "\n");
+    const refused = step(dir, ["audit"], codex.env);
+    assert.strictEqual(refused.status, 1);
+    assert.match(refused.stderr, /changed since begin/);
+    assert.deepStrictEqual(auditRound(dir), previous);
+    const begun = step(dir, ["begin"]);
+    assert.strictEqual(begun.status, 0, begun.stdout + begun.stderr);
+    assert.match(begun.stdout, /kept its starting snapshot/);
+    const full = fakeCodex();
+    const result = step(dir, ["audit"], full.env);
+    assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+    const prompt = fs.readFileSync(full.argsFile + ".prompt", "utf8");
+    assert.match(prompt, /task\.diff/);
+    assert.doesNotMatch(prompt, /code-audit-since\.diff|Earlier findings/);
+    assert.match(read(dir, `${auditReports}/task.diff`), /src\/label\.js/);
+    assert.strictEqual(auditRound(dir).base, previous.base);
+  });
+}
 
 test("audit retry recovers an interrupted lock takeover and keeps live owners", async () => {
   const dir = gateRepo("", highRiskGatePlan);
@@ -1194,12 +1383,14 @@ test("dispatch locks, invalid audit responses and changed inputs fail closed", (
   assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
   write(dir, "src/label.js", "exports.label = 'right';\n");
   assert.strictEqual(step(dir, ["verify", "1"], fakeClaude().env).status, 0);
-  const broken = fakeCodex({ review: { verdict: "PASS" } });
+  const { severity, ...missingSeverity } = wrongLabel;
+  const broken = fakeCodex({ review: { verdict: "PASS", findings: [missingSeverity] } });
   result = step(dir, ["audit"], broken.env);
   assert.strictEqual(result.status, 1);
   assert.strictEqual((result.stdout.match(/Retrying the read-only audit headlessly/g) || []).length, 1);
   assert.match(result.stderr, /failed after a headless retry/);
   assert.ok(!fs.existsSync(path.join(dir, ".codex/verify/fix-label/code-audit.json")));
+  assert.strictEqual(auditRound(dir), undefined);
   write(dir, ".codex/verify.json", '{"checks": [], "baseline": false}');
   result = step(dir, ["audit"], codex.env);
   assert.strictEqual(result.status, 1);
@@ -1301,6 +1492,83 @@ for (const cmd of ["npm run test", "npm run-script test"]) test(`baseline normal
   assert.match(result.stdout, /npm test fails only with errors that were there before the task started; not blocking/);
   assert.match(result.stdout, /VERDICT: PASS/);
   assert.deepStrictEqual(JSON.parse(read(dir, ".codex/autopilot/status.json")).phases["1"].preexisting, ["npm test"]);
+});
+
+function localFailingCheck(dir) {
+  const count = ".codex/autopilot/tool-count.txt";
+  const name = "ccw-check";
+  write(dir, "package.json", JSON.stringify({ scripts: { test: name } }));
+  write(dir, ".codex/verify.json", "{}");
+  write(dir, "errors.txt", oldError);
+  write(dir, "check.js", `const fs = require("fs");\nfs.appendFileSync(${JSON.stringify(count)}, "x");\nprocess.stdout.write(fs.readFileSync("errors.txt", "utf8")); process.exitCode = 1;\n`);
+  const bin = `node_modules/.bin/${name}`;
+  write(dir, bin, '#!/bin/sh\nexec node "$(dirname "$0")/../../check.js" "$@"\n');
+  fs.chmodSync(path.join(dir, bin), 0o755);
+  if (isWindows) write(dir, `${bin}.cmd`, '@node "%~dp0..\\..\\check.js" %*\r\n');
+  return () => read(dir, count);
+}
+
+test("a failing runner gate and project check share one baseline across phases", () => {
+  const dir = gateRepo("", twoGatePlan("npx ccw-check", "npm test"));
+  const runs = localFailingCheck(dir);
+  const first = step(dir, ["phase", "1"]);
+  assert.strictEqual(first.status, 0, first.stdout + first.stderr);
+  assert.match(first.stdout, /baseline: running 1 gate\/check command/);
+  assert.strictEqual(runs(), "x");
+  for (const phase of ["1", "2"]) {
+    if (phase === "2") assert.strictEqual(step(dir, ["phase", phase]).status, 0);
+    write(dir, "src/label.js", `module.exports = ${phase};\n`);
+    const result = step(dir, ["verify", phase], fakeClaude().env);
+    assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /npm test fails only with errors that were there before the task started/);
+    assert.doesNotMatch(result.stdout, /gate\/check: npx ccw-check/);
+  }
+  assert.strictEqual(runs(), "xxx");
+});
+
+test("different phase gates keep their own baseline when there are no project checks", () => {
+  const dir = gateRepo("", twoGatePlan("npx ccw-check", "npm test"));
+  const runs = localFailingCheck(dir);
+  write(dir, ".codex/verify.json", '{"checks":[]}');
+  const first = step(dir, ["phase", "1"]);
+  assert.strictEqual(first.status, 0, first.stdout + first.stderr);
+  assert.match(first.stdout, /baseline: running 2 gate\/check commands?/);
+  assert.strictEqual(runs(), "xx");
+  const baseline = lib.readBaseline(dir, "fix-label").commands;
+  assert.strictEqual(baseline["npx ccw-check"].ok, false);
+  assert.strictEqual(baseline["npm test"].ok, false);
+  assert.notDeepStrictEqual(baseline["npx ccw-check"].lines, baseline["npm test"].lines);
+
+  const claude = fakeClaude();
+  for (const [phase, gate] of [["1", "npx ccw-check"], ["2", "npm test"]]) {
+    if (phase === "2") assert.strictEqual(step(dir, ["phase", phase]).status, 0);
+    write(dir, "src/label.js", `module.exports = ${phase};\n`);
+    const result = step(dir, ["verify", phase], claude.env);
+    assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, new RegExp(`${gate} fails only with errors that were there before the task started`));
+  }
+  write(dir, "errors.txt", `${oldError}\nNew tool diagnostic\n`);
+  const result = step(dir, ["verify", "2"], claude.env);
+  assert.strictEqual(result.status, 2, result.stdout + result.stderr);
+  assert.match(result.stdout, /New since the task started:\nNew tool diagnostic/);
+});
+
+test("a runner gate keeps its baseline credit when the matching script changes", () => {
+  const dir = gateRepo("", gatePlan.replace("node gate.js", "npx ccw-check"));
+  const runs = localFailingCheck(dir);
+  const begun = step(dir, ["begin"]);
+  assert.strictEqual(begun.status, 0, begun.stdout + begun.stderr);
+  assert.strictEqual(runs(), "x");
+  const baseline = lib.readBaseline(dir, "fix-label").commands;
+  assert.strictEqual(baseline["npm test"].ok, false);
+  assert.deepStrictEqual(baseline["npx ccw-check"], baseline["npm test"]);
+  assert.strictEqual(step(dir, ["phase", "1"]).status, 0);
+  write(dir, "package.json", JSON.stringify({ scripts: { test: 'node -e "process.exit(0)"' } }));
+  const result = step(dir, ["verify", "1"], fakeClaude().env);
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /npx ccw-check fails only with errors that were there before the task started/);
+  assert.match(result.stdout, /gate\/check: npm test/);
+  assert.strictEqual(runs(), "xx");
 });
 
 test("a gate with a new failure exits 2 and lists what's new; the 3rd failure stops the run", () => {
@@ -1628,6 +1896,9 @@ test("green verification deduplicates checks and makes one structured alignment 
   assert.strictEqual(calls.length, 1);
   assert.ok(calls[0].args.includes("--json-schema"));
   assert.strictEqual(calls[0].args[calls[0].args.indexOf("--max-turns") + 1], "20");
+  const settings = calls[0].args.indexOf("--settings");
+  assert.ok(settings >= 0 && settings < calls[0].args.indexOf("--allowedTools"));
+  assert.deepStrictEqual(JSON.parse(calls[0].args[settings + 1]), { disableAllHooks: true });
   assert.match(calls[0].prompt, /Read source files only to confirm a suspected defect/);
   assert.match(calls[0].prompt, /Diff under review:[\s\S]*module.exports/);
   assert.match(read(dir, ".codex/verify/fix-label/alignment.md"), /all: src\/label.js:1/);
@@ -1640,13 +1911,38 @@ test("green verification deduplicates checks and makes one structured alignment 
   for (let audit = 0; audit < 2; audit += 1) {
     const checked = step(dir, ["audit"]);
     assert.strictEqual(checked.status, 0, checked.stdout + checked.stderr);
-    assert.match(checked.stdout, audit ? /gate\/check: reused result for tree [0-9a-f]{7}/ : /gate\/check: node gate\.js/);
-    assert.strictEqual(read(dir, count), "xx");
+    assert.match(checked.stdout, /gate\/check: reused result for tree [0-9a-f]{7}/);
+    assert.strictEqual(read(dir, count), "x");
     fs.unlinkSync(path.join(dir, ".codex/verify/fix-label/code-audit.json"));
   }
   write(dir, "src/label.js", "module.exports = 'better';\n");
   assert.strictEqual(step(dir, ["verify", "1"], claude.env).status, 0);
-  assert.strictEqual(read(dir, count), "xxx");
+  assert.strictEqual(read(dir, count), "xx");
+});
+
+test("the final audit runs checks when a full phase run missed an earlier gate", () => {
+  const dir = gateRepo("", twoGatePlan("node gate.js", "node second.js"));
+  const count = ".codex/autopilot/gate-count.txt";
+  for (const [file, mark] of [["gate.js", "a"], ["second.js", "b"]]) {
+    write(dir, file, `require("fs").appendFileSync(${JSON.stringify(count)}, "${mark}");`);
+  }
+  for (const phase of ["1", "2"]) {
+    assert.strictEqual(step(dir, ["phase", phase]).status, 0);
+    write(dir, "src/label.js", `module.exports = ${phase};\n`);
+    const result = step(dir, ["verify", phase], fakeClaude().env);
+    assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  }
+  const { checked } = JSON.parse(read(dir, ".codex/autopilot/status.json"));
+  assert.strictEqual(checked.full, true);
+  assert.deepStrictEqual(checked.commands, ["node second.js"]);
+  write(dir, count, "");
+  write(dir, ".codex/verify/fix-label/final-qa.md", "QA: PASS\n");
+  assert.strictEqual(step(dir, ["attest", "qa"]).status, 0);
+  const result = step(dir, ["audit"]);
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /gate\/check: node gate\.js/);
+  assert.match(result.stdout, /gate\/check: node second\.js/);
+  assert.strictEqual([...read(dir, count)].sort().join(""), "ab");
 });
 
 test("phase verification runs affected tests and final audit runs and reuses the full suite", () => {
@@ -1742,7 +2038,10 @@ test("single-phase handoff begins automatically, pauses on PASS and wait names n
   const codex = fakeCodex({ threads: [liveThread(liveId, dir)] });
   const resumed = autopilot(dir, ["handoff", ".codex/plans/add-badge.md", "--phase", "2", "--continue"], codex.env);
   assert.strictEqual(resumed.status, 0, resumed.stdout + resumed.stderr);
-  assert.match(fs.readFileSync(codex.argsFile, "utf8"), /section Single-phase handoff\. Resume only phase 2/);
+  const message = JSON.parse(read(dir, ".codex/autopilot/handoff.json")).message;
+  assert.match(message, /section Single-phase handoff\. Resume only phase 2/);
+  assert.match(message, /Fix the MUST findings[\s\S]*leave SHOULD findings alone/);
+  assert.doesNotMatch(message, /["';&|<>()`$]/);
 });
 
 

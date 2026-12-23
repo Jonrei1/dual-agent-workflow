@@ -36,6 +36,7 @@ if (args[0] === "exec") {
   const prompt = fs.readFileSync(0, "utf8");
   fs.writeFileSync(config.argsFile + ".prompt", prompt);
   if (args.includes("-o")) {
+    if (config.auditEdit) fs.writeFileSync(config.auditEdit.file, config.auditEdit.text);
     const schema = JSON.parse(fs.readFileSync(args[args.indexOf("--output-schema") + 1], "utf8"));
     fs.writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify(config.review || { findings: [], verdict: schema.properties.verdict.enum.includes("PASS") ? "PASS" : "APPROVE" }));
   } else if (config.execute && !config.execCode) {

@@ -1,0 +1,5 @@
+# Route project approval requests to Codex's automatic reviewer.
+approval_policy = "on-request"
+approvals_reviewer = "auto_review"
+# Every call resends the whole chat, so compact long chats early.
+model_auto_compact_token_limit = 120000
